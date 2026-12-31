@@ -479,6 +479,28 @@ fn test_verglas_pt_edge_cases_and_hardening() {
 	verglas_pt_sh_eval_irradiance(&pr_unit, nan32, 1.0, 0.0, unsafe { &rgb_s[0] })
 	assert rgb_s[0] == 0.0 && rgb_s[1] == 0.0 && rgb_s[2] == 0.0
 
+	// Negative radiance and f32 overflow must not poison the accumulated coefficients
+	mut pr_neg := VerglasPtProbe{}
+	verglas_pt_sh_accum_dir(&pr_neg, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0)
+	neg_r := pr_neg.sh_r[0]
+	neg_g := pr_neg.sh_g[0]
+	neg_b := pr_neg.sh_b[0]
+	verglas_pt_sh_accum_dir(&pr_neg, 0.0, 1.0, 0.0, -2.0, 1.0, 1.0, 1.0)
+	assert pr_neg.sh_r[0] == neg_r
+	assert pr_neg.sh_g[0] == neg_g
+	assert pr_neg.sh_b[0] == neg_b
+
+	mut pr_ovf := VerglasPtProbe{}
+	verglas_pt_sh_accum_dir(&pr_ovf, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0)
+	ovf_r := pr_ovf.sh_r[0]
+	ovf_g := pr_ovf.sh_g[0]
+	verglas_pt_sh_accum_dir(&pr_ovf, 0.0, 1.0, 0.0, f32(3.0e38), 0.0, 0.0, 10.0)
+	assert pr_ovf.sh_r[0] == ovf_r
+	assert pr_ovf.sh_g[0] == ovf_g
+	mut rgb_o := [3]f32{}
+	verglas_pt_sh_eval_irradiance(&pr_ovf, 0.0, 1.0, 0.0, unsafe { &rgb_o[0] })
+	assert rgb_o[0] > 0.0 && !math.is_nan(f64(rgb_o[0]))
+
 	mut pr_poison := VerglasPtProbe{
 		sh_r: [nan32, 0.0, 0.0, 0.0]!
 		sh_g: [pinf32, 0.0, 0.0, 0.0]!
