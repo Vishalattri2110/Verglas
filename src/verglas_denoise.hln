@@ -470,7 +470,8 @@ def vdn_dispatch_groups(dim: U32) -> U32
   if dim == 0
     return 0
   end
-  (dim + vdn_workgroup_size_const - 1) / vdn_workgroup_size_const
+  # Overflow-safe equivalent of (dim + 7) / 8: dim + 7 wraps for dim > 0xFFFFFFF8.
+  ((dim - 1) / vdn_workgroup_size_const) + 1
 end
 
 # ── Push-constant builders ────────────────────────────────────────────────────

@@ -98,6 +98,7 @@ def test_even_clamped_extents_across_resolutions() -> Void
   check_even_extent(drs.vdrs_scaled_extent(128, 96, 3.0), 128, 96, 64, 64)
   check_even_extent(drs.vdrs_scaled_extent(32, 32, 1.0), 32, 32, 64, 64)
   check_even_extent(drs.vdrs_scaled_extent(0, 0, 1.0), 0, 0, 64, 64)
+  check_even_extent(drs.vdrs_scaled_extent(0xFFFFFFFF, 1080, 1.0), 0xFFFFFFFF, 1080, 4294967294, 1080)
   nan_v: F32 = bitcast[F32](0x7FC00000.to_u32)
   check_even_extent(drs.vdrs_scaled_extent(1920, 1080, nan_v), 1920, 1080, 1920, 1080)
 end
