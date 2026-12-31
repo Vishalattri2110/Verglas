@@ -358,3 +358,50 @@ def test_framegen_2d_beats_naive_blend_and_preserves_ui() -> Void
   t.assert(sw.f32_abs(out_fg[o_ui + 2] - 0.15) < 0.001, "UI B preserved")
   _ = dummy[0]
 end
+
+def test_framegen_2d_both_warps_oob_falls_back_to_current() -> Void
+  mod_fg = StaticArray[U8, 16384].zero()
+  b = ir.CorbelIrBuilder.zero()
+  cb2d.build_framegen_2d(&b)
+  l_fg = b.finalize(mod_fg.as_slice, nil).to_usize
+
+  prev = StaticArray[F32, 9216].zero()
+  curr = StaticArray[F32, 9216].zero()
+  mv_p2c = StaticArray[F32, 9216].zero()
+  mv_c2p = StaticArray[F32, 9216].zero()
+  ui = StaticArray[F32, 9216].zero()
+  out_fg = StaticArray[F32, 9216].zero()
+
+  y: U32 = 0
+  while y < img_h
+    x: U32 = 0
+    while x < img_w
+      hp_set_px(&prev[0], x, y, 0.2, 0.2, 0.2, 1.0)
+      hp_set_px(&curr[0], x, y, 0.8, 0.8, 0.8, 1.0)
+      # +10 px on both sides pushes the top-left corner out of frame in both directions.
+      hp_set_px(&mv_p2c[0], x, y, 10.0, 0.0, 0.0, 1.0)
+      hp_set_px(&mv_c2p[0], x, y, 10.0, 0.0, 0.0, 1.0)
+      x += 1
+    end
+    y += 1
+  end
+
+  env = sw.SwExecEnv.zero()
+  env.hdr_texs[0] = sw.SwHdrImage2D.new(img_w, img_h, &prev[0], img_f32)
+  env.hdr_texs[1] = sw.SwHdrImage2D.new(img_w, img_h, &curr[0], img_f32)
+  env.hdr_texs[2] = sw.SwHdrImage2D.new(img_w, img_h, &mv_p2c[0], img_f32)
+  env.hdr_texs[3] = sw.SwHdrImage2D.new(img_w, img_h, &mv_c2p[0], img_f32)
+  env.hdr_texs[4] = sw.SwHdrImage2D.new(img_w, img_h, &ui[0], img_f32)
+  env.hdr_texs[5] = sw.SwHdrImage2D.new(img_w, img_h, &out_fg[0], img_f32)
+  env.params_f[0] = 1.0.to_f32 / (img_w.to_f32 - 1.0)
+  env.params_f[1] = 1.0.to_f32 / (img_h.to_f32 - 1.0)
+  env.params_f[2] = 0.5
+  t.assert(sw.dispatch_compute_sw(mod_fg.as_slice.slice(0, l_fg), &env, img_w, img_h, 1) == abi.corbel_ok, "framegen_2d both-oob dispatch ok")
+  t.assert(hp_all_finite(&out_fg[0]), "framegen_2d both-oob finite")
+
+  # Both warps are out of bounds at (0, 0), so the unwarped current texel wins.
+  o_corner = 0
+  t.assert(sw.f32_abs(out_fg[o_corner + 0] - 0.8) < 0.001, "both OOB falls back to curr R")
+  t.assert(sw.f32_abs(out_fg[o_corner + 1] - 0.8) < 0.001, "both OOB falls back to curr G")
+  t.assert(sw.f32_abs(out_fg[o_corner + 2] - 0.8) < 0.001, "both OOB falls back to curr B")
+end
