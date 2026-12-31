@@ -1,0 +1,729 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+
+import "std/test" as t
+import "std/binary" as binary
+import "abi" as abi
+import "ir" as ir
+import "ir_verify" as ir_verify
+import "backend_sw" as sw
+import "amdgpu/isa_rdna3" as isa
+
+def put_f32(buf: Slice[U8], idx: Usize, val: F32) -> Void
+  binary.put_u32_le(buf, idx * 4, abi.pack_f32(val))
+end
+
+def get_f32(buf: Slice[U8], idx: Usize) -> F32
+  abi.unpack_f32(binary.get_u32_le(buf, idx * 4))
+end
+
+def has_nonzero_digest(d: StaticArray[U8, 32]) -> Bool
+  i: Usize = 0
+  while i < 32
+    if d[i] != 0
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+# Mirror of tools/verglas_gen_shaders.hln builders so standalone `hlc test --backend c`
+# verifies all 14 .cbir modules without requiring pre-generated build/shaders files.
+
+def build_spatial_upscale(b: Ptr[ir.CorbelIrBuilder]) -> Void
+  b.init(ir.ir_stage_compute, 16, 1, 0, 64)
+  b.set_workgroup(8, 8, 1)
+  k0 = b.add_const_f32(0.0).to_u16
+  k4096 = b.add_const_f32(4096.0).to_u16
+  k64 = b.add_const_f32(64.0).to_u16
+  b.emit(ir.ir_load_in_u, 0, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_load_buf_f, 1, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_load_const_f, 2, 0, 0, 0, 0, k0)
+  b.emit(ir.ir_load_const_f, 3, 0, 0, 0, 0, k4096)
+  b.emit(ir.ir_load_const_f, 4, 0, 0, 0, 0, k64)
+  b.emit(ir.ir_max_f, 5, 1, 2, 0, 0, 0)
+  b.emit(ir.ir_min_f, 6, 5, 3, 0, 0, 0)
+  b.emit(ir.ir_sqrt_f, 7, 6, 0, 0, 0, 0)
+  b.emit(ir.ir_max_f, 8, 7, 2, 0, 0, 0)
+  b.emit(ir.ir_min_f, 9, 8, 4, 0, 0, 0)
+  b.emit(ir.ir_store_buf_f, 0, 0, 9, 0, 0, 0)
+  b.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+end
+
+def build_sharpen(b: Ptr[ir.CorbelIrBuilder]) -> Void
+  b.init(ir.ir_stage_compute, 20, 1, 0, 128)
+  b.set_workgroup(8, 8, 1)
+  k_lo = b.add_const_f32(0.0).to_u16
+  k_hi = b.add_const_f32(64.0).to_u16
+  k_eps = b.add_const_f32(0.001).to_u16
+  k_gain_hi = b.add_const_f32(1.15).to_u16
+  b.emit(ir.ir_load_in_u, 0, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_load_buf_f, 1, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_load_buf_f, 2, 0, 0, 0, 1, 0)
+  b.emit(ir.ir_load_param_f, 3, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_load_const_f, 4, 0, 0, 0, 0, k_lo)
+  b.emit(ir.ir_load_const_f, 5, 0, 0, 0, 0, k_hi)
+  b.emit(ir.ir_load_const_f, 6, 0, 0, 0, 0, k_eps)
+  b.emit(ir.ir_load_const_f, 7, 0, 0, 0, 0, k_gain_hi)
+  b.emit(ir.ir_max_f, 8, 1, 4, 0, 0, 0)
+  b.emit(ir.ir_min_f, 9, 8, 5, 0, 0, 0)
+  b.emit(ir.ir_max_f, 10, 2, 4, 0, 0, 0)
+  b.emit(ir.ir_min_f, 11, 10, 5, 0, 0, 0)
+  b.emit(ir.ir_max_f, 12, 3, 4, 0, 0, 0)
+  b.emit(ir.ir_min_f, 13, 12, 7, 0, 0, 0)
+  b.emit(ir.ir_sub_f, 14, 9, 11, 0, 0, 0)
+  b.emit(ir.ir_abs_f, 15, 14, 0, 0, 0, 0)
+  b.emit(ir.ir_cmp_gt_f, 16, 15, 6, 0, 0, 0)
+  b.emit(ir.ir_fma_f, 17, 14, 13, 9, 0, 0)
+  b.emit(ir.ir_select_f, 18, 17, 9, 16, 0, 0)
+  b.emit(ir.ir_max_f, 19, 18, 4, 0, 0, 0)
+  b.emit(ir.ir_min_f, 18, 19, 5, 0, 0, 0)
+  b.emit(ir.ir_store_buf_f, 0, 0, 18, 0, 0, 0)
+  b.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+end
+
+def build_temporal(b: Ptr[ir.CorbelIrBuilder]) -> Void
+  b.init(ir.ir_stage_compute, 20, 1, 0, 128)
+  b.set_workgroup(8, 8, 1)
+  k_lo = b.add_const_f32(0.0).to_u16
+  k_hi = b.add_const_f32(64.0).to_u16
+  k_one = b.add_const_f32(1.0).to_u16
+  k_cw = b.add_const_f32(0.125).to_u16
+  k_cut = b.add_const_f32(0.5).to_u16
+  b.emit(ir.ir_load_in_u, 0, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_load_buf_f, 1, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_load_buf_f, 2, 0, 0, 0, 1, 0)
+  b.emit(ir.ir_load_buf_f, 3, 0, 0, 0, 2, 0)
+  b.emit(ir.ir_load_const_f, 4, 0, 0, 0, 0, k_lo)
+  b.emit(ir.ir_load_const_f, 5, 0, 0, 0, 0, k_hi)
+  b.emit(ir.ir_load_const_f, 6, 0, 0, 0, 0, k_one)
+  b.emit(ir.ir_load_const_f, 7, 0, 0, 0, 0, k_cw)
+  b.emit(ir.ir_load_const_f, 8, 0, 0, 0, 0, k_cut)
+  b.emit(ir.ir_max_f, 9, 1, 4, 0, 0, 0)
+  b.emit(ir.ir_min_f, 10, 9, 5, 0, 0, 0)
+  b.emit(ir.ir_max_f, 11, 2, 4, 0, 0, 0)
+  b.emit(ir.ir_min_f, 12, 11, 5, 0, 0, 0)
+  b.emit(ir.ir_max_f, 13, 3, 4, 0, 0, 0)
+  b.emit(ir.ir_min_f, 14, 13, 6, 0, 0, 0)
+  b.emit(ir.ir_max_f, 15, 14, 7, 0, 0, 0)
+  b.emit(ir.ir_sub_f, 16, 6, 15, 0, 0, 0)
+  b.emit(ir.ir_mul_f, 17, 12, 16, 0, 0, 0)
+  b.emit(ir.ir_fma_f, 18, 10, 15, 17, 0, 0)
+  b.emit(ir.ir_cmp_gt_f, 19, 14, 8, 0, 0, 0)
+  b.emit(ir.ir_select_f, 18, 10, 18, 19, 0, 0)
+  b.emit(ir.ir_max_f, 17, 18, 4, 0, 0, 0)
+  b.emit(ir.ir_min_f, 18, 17, 5, 0, 0, 0)
+  b.emit(ir.ir_store_buf_f, 0, 0, 18, 0, 0, 0)
+  b.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+end
+
+def build_framegen(b: Ptr[ir.CorbelIrBuilder]) -> Void
+  b.init(ir.ir_stage_compute, 16, 1, 0, 64)
+  b.set_workgroup(8, 8, 1)
+  k_lo = b.add_const_f32(0.0).to_u16
+  k_hi = b.add_const_f32(64.0).to_u16
+  k_half = b.add_const_f32(0.5).to_u16
+  b.emit(ir.ir_load_in_u, 0, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_load_buf_f, 1, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_load_buf_f, 2, 0, 0, 0, 1, 0)
+  b.emit(ir.ir_load_const_f, 3, 0, 0, 0, 0, k_lo)
+  b.emit(ir.ir_load_const_f, 4, 0, 0, 0, 0, k_hi)
+  b.emit(ir.ir_load_const_f, 5, 0, 0, 0, 0, k_half)
+  b.emit(ir.ir_max_f, 6, 1, 3, 0, 0, 0)
+  b.emit(ir.ir_min_f, 7, 6, 4, 0, 0, 0)
+  b.emit(ir.ir_max_f, 8, 2, 3, 0, 0, 0)
+  b.emit(ir.ir_min_f, 9, 8, 4, 0, 0, 0)
+  b.emit(ir.ir_add_f, 10, 7, 9, 0, 0, 0)
+  b.emit(ir.ir_mul_f, 11, 10, 5, 0, 0, 0)
+  b.emit(ir.ir_max_f, 12, 11, 3, 0, 0, 0)
+  b.emit(ir.ir_min_f, 13, 12, 4, 0, 0, 0)
+  b.emit(ir.ir_store_buf_f, 0, 0, 13, 0, 0, 0)
+  b.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+end
+
+def build_luma_prep(b: Ptr[ir.CorbelIrBuilder]) -> Void
+  b.init(ir.ir_stage_compute, 16, 1, 0, 64)
+  b.set_workgroup(8, 8, 1)
+  k_zero = b.add_const_f32(0.0).to_u16
+  k_hdr = b.add_const_f32(65504.0).to_u16
+  k_w = b.add_const_f32(0.7152).to_u16
+  k_one = b.add_const_f32(1.0).to_u16
+  b.emit(ir.ir_load_in_u, 0, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_load_buf_f, 1, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_load_const_f, 2, 0, 0, 0, 0, k_zero)
+  b.emit(ir.ir_load_const_f, 3, 0, 0, 0, 0, k_hdr)
+  b.emit(ir.ir_load_const_f, 4, 0, 0, 0, 0, k_w)
+  b.emit(ir.ir_load_const_f, 5, 0, 0, 0, 0, k_one)
+  b.emit(ir.ir_max_f, 6, 1, 2, 0, 0, 0)
+  b.emit(ir.ir_min_f, 7, 6, 3, 0, 0, 0)
+  b.emit(ir.ir_mul_f, 8, 7, 4, 0, 0, 0)
+  b.emit(ir.ir_add_f, 9, 5, 8, 0, 0, 0)
+  b.emit(ir.ir_div_f, 10, 8, 9, 0, 0, 0)
+  b.emit(ir.ir_max_f, 11, 10, 2, 0, 0, 0)
+  b.emit(ir.ir_min_f, 12, 11, 5, 0, 0, 0)
+  b.emit(ir.ir_store_buf_f, 0, 0, 12, 0, 0, 0)
+  b.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+end
+
+def build_reactive_mask(b: Ptr[ir.CorbelIrBuilder]) -> Void
+  b.init(ir.ir_stage_compute, 16, 1, 0, 64)
+  b.set_workgroup(8, 8, 1)
+  k_scale = b.add_const_f32(4.0).to_u16
+  k_lo = b.add_const_f32(0.0).to_u16
+  k_hi = b.add_const_f32(1.0).to_u16
+  b.emit(ir.ir_load_in_u, 0, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_load_buf_f, 1, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_abs_f, 2, 1, 0, 0, 0, 0)
+  b.emit(ir.ir_load_const_f, 3, 0, 0, 0, 0, k_scale)
+  b.emit(ir.ir_mul_f, 4, 2, 3, 0, 0, 0)
+  b.emit(ir.ir_load_const_f, 5, 0, 0, 0, 0, k_lo)
+  b.emit(ir.ir_load_const_f, 6, 0, 0, 0, 0, k_hi)
+  b.emit(ir.ir_max_f, 7, 4, 5, 0, 0, 0)
+  b.emit(ir.ir_min_f, 8, 7, 6, 0, 0, 0)
+  b.emit(ir.ir_store_buf_f, 0, 0, 8, 0, 0, 0)
+  b.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+end
+
+def build_denoise_spec(b: Ptr[ir.CorbelIrBuilder]) -> Void
+  b.init(ir.ir_stage_compute, 16, 1, 0, 64)
+  b.set_workgroup(8, 8, 1)
+  k_lo = b.add_const_f32(0.0).to_u16
+  k_hi = b.add_const_f32(64.0).to_u16
+  k_h = b.add_const_f32(0.8).to_u16
+  k_c = b.add_const_f32(0.2).to_u16
+  b.emit(ir.ir_load_in_u, 0, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_load_buf_f, 1, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_load_buf_f, 2, 0, 0, 0, 1, 0)
+  b.emit(ir.ir_load_const_f, 3, 0, 0, 0, 0, k_lo)
+  b.emit(ir.ir_load_const_f, 4, 0, 0, 0, 0, k_hi)
+  b.emit(ir.ir_load_const_f, 5, 0, 0, 0, 0, k_h)
+  b.emit(ir.ir_load_const_f, 6, 0, 0, 0, 0, k_c)
+  b.emit(ir.ir_max_f, 7, 1, 3, 0, 0, 0)
+  b.emit(ir.ir_min_f, 8, 7, 4, 0, 0, 0)
+  b.emit(ir.ir_max_f, 9, 2, 3, 0, 0, 0)
+  b.emit(ir.ir_min_f, 10, 9, 4, 0, 0, 0)
+  b.emit(ir.ir_mul_f, 11, 10, 5, 0, 0, 0)
+  b.emit(ir.ir_fma_f, 12, 8, 6, 11, 0, 0)
+  b.emit(ir.ir_max_f, 13, 12, 3, 0, 0, 0)
+  b.emit(ir.ir_min_f, 14, 13, 4, 0, 0, 0)
+  b.emit(ir.ir_store_buf_f, 0, 0, 14, 0, 0, 0)
+  b.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+end
+
+def build_depth_dilate(b: Ptr[ir.CorbelIrBuilder]) -> Void
+  b.init(ir.ir_stage_compute, 16, 1, 0, 64)
+  b.set_workgroup(8, 8, 1)
+  k_lo = b.add_const_f32(0.0).to_u16
+  k_hi = b.add_const_f32(1.0).to_u16
+  b.emit(ir.ir_load_in_u, 0, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_load_buf_f, 1, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_load_buf_f, 2, 0, 0, 0, 1, 0)
+  b.emit(ir.ir_load_const_f, 3, 0, 0, 0, 0, k_lo)
+  b.emit(ir.ir_load_const_f, 4, 0, 0, 0, 0, k_hi)
+  b.emit(ir.ir_cmp_eq_f, 5, 1, 1, 0, 0, 0)
+  b.emit(ir.ir_select_f, 6, 1, 4, 5, 0, 0)
+  b.emit(ir.ir_max_f, 7, 6, 3, 0, 0, 0)
+  b.emit(ir.ir_min_f, 8, 7, 4, 0, 0, 0)
+  b.emit(ir.ir_cmp_eq_f, 9, 2, 2, 0, 0, 0)
+  b.emit(ir.ir_select_f, 10, 2, 4, 9, 0, 0)
+  b.emit(ir.ir_max_f, 11, 10, 3, 0, 0, 0)
+  b.emit(ir.ir_min_f, 12, 11, 4, 0, 0, 0)
+  b.emit(ir.ir_min_f, 13, 8, 12, 0, 0, 0)
+  b.emit(ir.ir_store_buf_f, 0, 0, 13, 0, 0, 0)
+  b.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+end
+
+def build_optflow_pyr(b: Ptr[ir.CorbelIrBuilder]) -> Void
+  b.init(ir.ir_stage_compute, 16, 1, 0, 64)
+  b.set_workgroup(8, 8, 1)
+  k_neg = b.add_const_f32(-256.0).to_u16
+  k_pos = b.add_const_f32(256.0).to_u16
+  k_zero = b.add_const_f32(0.0).to_u16
+  k_step = b.add_const_f32(0.5).to_u16
+  b.emit(ir.ir_load_in_u, 0, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_load_buf_f, 1, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_load_buf_f, 2, 0, 0, 0, 1, 0)
+  b.emit(ir.ir_load_const_f, 3, 0, 0, 0, 0, k_neg)
+  b.emit(ir.ir_load_const_f, 4, 0, 0, 0, 0, k_pos)
+  b.emit(ir.ir_load_const_f, 5, 0, 0, 0, 0, k_zero)
+  b.emit(ir.ir_load_const_f, 6, 0, 0, 0, 0, k_step)
+  b.emit(ir.ir_cmp_eq_f, 7, 1, 1, 0, 0, 0)
+  b.emit(ir.ir_select_f, 8, 1, 5, 7, 0, 0)
+  b.emit(ir.ir_max_f, 9, 8, 3, 0, 0, 0)
+  b.emit(ir.ir_min_f, 10, 9, 4, 0, 0, 0)
+  b.emit(ir.ir_cmp_eq_f, 11, 2, 2, 0, 0, 0)
+  b.emit(ir.ir_select_f, 12, 2, 5, 11, 0, 0)
+  b.emit(ir.ir_max_f, 13, 12, 3, 0, 0, 0)
+  b.emit(ir.ir_min_f, 14, 13, 4, 0, 0, 0)
+  b.emit(ir.ir_fma_f, 15, 14, 6, 10, 0, 0)
+  b.emit(ir.ir_max_f, 14, 15, 3, 0, 0, 0)
+  b.emit(ir.ir_min_f, 15, 14, 4, 0, 0, 0)
+  b.emit(ir.ir_store_buf_f, 0, 0, 15, 0, 0, 0)
+  b.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+end
+
+def build_pt_probes(b: Ptr[ir.CorbelIrBuilder]) -> Void
+  b.init(ir.ir_stage_compute, 16, 1, 0, 64)
+  b.set_workgroup(64, 1, 1)
+  k_lo = b.add_const_f32(0.0).to_u16
+  k_hi = b.add_const_f32(64.0).to_u16
+  k_keep = b.add_const_f32(0.95).to_u16
+  k_new = b.add_const_f32(0.05).to_u16
+  b.emit(ir.ir_load_in_u, 0, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_load_buf_f, 1, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_load_buf_f, 2, 0, 0, 0, 1, 0)
+  b.emit(ir.ir_load_const_f, 3, 0, 0, 0, 0, k_lo)
+  b.emit(ir.ir_load_const_f, 4, 0, 0, 0, 0, k_hi)
+  b.emit(ir.ir_load_const_f, 5, 0, 0, 0, 0, k_keep)
+  b.emit(ir.ir_load_const_f, 6, 0, 0, 0, 0, k_new)
+  b.emit(ir.ir_max_f, 7, 1, 3, 0, 0, 0)
+  b.emit(ir.ir_min_f, 8, 7, 4, 0, 0, 0)
+  b.emit(ir.ir_max_f, 9, 2, 3, 0, 0, 0)
+  b.emit(ir.ir_min_f, 10, 9, 4, 0, 0, 0)
+  b.emit(ir.ir_mul_f, 11, 8, 5, 0, 0, 0)
+  b.emit(ir.ir_fma_f, 12, 10, 6, 11, 0, 0)
+  b.emit(ir.ir_max_f, 13, 12, 3, 0, 0, 0)
+  b.emit(ir.ir_min_f, 14, 13, 4, 0, 0, 0)
+  b.emit(ir.ir_store_buf_f, 0, 0, 14, 0, 0, 0)
+  b.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+end
+
+def build_pt_trace(b: Ptr[ir.CorbelIrBuilder]) -> Void
+  b.init(ir.ir_stage_compute, 8, 1, 0, 64)
+  b.set_workgroup(8, 8, 1)
+  k_lo = b.add_const_f32(0.0).to_u16
+  k_hi = b.add_const_f32(16.0).to_u16
+  b.emit(ir.ir_load_in_u, 0, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_load_buf_f, 1, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_load_const_f, 2, 0, 0, 0, 0, k_lo)
+  b.emit(ir.ir_load_const_f, 3, 0, 0, 0, 0, k_hi)
+  b.emit(ir.ir_max_f, 4, 1, 2, 0, 0, 0)
+  b.emit(ir.ir_min_f, 5, 4, 3, 0, 0, 0)
+  b.emit(ir.ir_store_buf_f, 0, 0, 5, 0, 0, 0)
+  b.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+end
+
+def build_pt_temporal(b: Ptr[ir.CorbelIrBuilder]) -> Void
+  b.init(ir.ir_stage_compute, 16, 1, 0, 64)
+  b.set_workgroup(8, 8, 1)
+  k_lo = b.add_const_f32(0.0).to_u16
+  k_hi = b.add_const_f32(64.0).to_u16
+  k_h = b.add_const_f32(0.9).to_u16
+  k_c = b.add_const_f32(0.1).to_u16
+  b.emit(ir.ir_load_in_u, 0, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_load_buf_f, 1, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_load_buf_f, 2, 0, 0, 0, 1, 0)
+  b.emit(ir.ir_load_const_f, 3, 0, 0, 0, 0, k_lo)
+  b.emit(ir.ir_load_const_f, 4, 0, 0, 0, 0, k_hi)
+  b.emit(ir.ir_load_const_f, 5, 0, 0, 0, 0, k_h)
+  b.emit(ir.ir_load_const_f, 6, 0, 0, 0, 0, k_c)
+  b.emit(ir.ir_max_f, 7, 1, 3, 0, 0, 0)
+  b.emit(ir.ir_min_f, 8, 7, 4, 0, 0, 0)
+  b.emit(ir.ir_max_f, 9, 2, 3, 0, 0, 0)
+  b.emit(ir.ir_min_f, 10, 9, 4, 0, 0, 0)
+  b.emit(ir.ir_mul_f, 11, 10, 5, 0, 0, 0)
+  b.emit(ir.ir_fma_f, 12, 8, 6, 11, 0, 0)
+  b.emit(ir.ir_max_f, 13, 12, 3, 0, 0, 0)
+  b.emit(ir.ir_min_f, 14, 13, 4, 0, 0, 0)
+  b.emit(ir.ir_store_buf_f, 0, 0, 14, 0, 0, 0)
+  b.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+end
+
+def build_pt_atrous(b: Ptr[ir.CorbelIrBuilder]) -> Void
+  b.init(ir.ir_stage_compute, 16, 1, 0, 128)
+  b.set_workgroup(8, 8, 1)
+  k_lo = b.add_const_f32(0.0).to_u16
+  k_hi = b.add_const_f32(64.0).to_u16
+  k_w = b.add_const_f32(0.25).to_u16
+  k_one = b.add_const_f32(1.0).to_u16
+  k_sharp = b.add_const_f32(4.0).to_u16
+  b.emit(ir.ir_load_in_u, 0, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_load_buf_f, 1, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_load_buf_f, 2, 0, 0, 0, 1, 0)
+  b.emit(ir.ir_load_const_f, 3, 0, 0, 0, 0, k_lo)
+  b.emit(ir.ir_load_const_f, 4, 0, 0, 0, 0, k_hi)
+  b.emit(ir.ir_load_const_f, 5, 0, 0, 0, 0, k_w)
+  b.emit(ir.ir_load_const_f, 6, 0, 0, 0, 0, k_one)
+  b.emit(ir.ir_load_const_f, 7, 0, 0, 0, 0, k_sharp)
+  b.emit(ir.ir_max_f, 8, 1, 3, 0, 0, 0)
+  b.emit(ir.ir_min_f, 1, 8, 4, 0, 0, 0)
+  b.emit(ir.ir_max_f, 9, 2, 3, 0, 0, 0)
+  b.emit(ir.ir_min_f, 2, 9, 4, 0, 0, 0)
+  b.emit(ir.ir_loop_begin, 0, 0, 0, 0, 0, 3)
+  b.emit(ir.ir_sub_f, 10, 1, 2, 0, 0, 0)
+  b.emit(ir.ir_mul_f, 11, 10, 10, 0, 0, 0)
+  b.emit(ir.ir_fma_f, 12, 11, 7, 6, 0, 0)
+  b.emit(ir.ir_div_f, 13, 5, 12, 0, 0, 0)
+  b.emit(ir.ir_sub_f, 14, 6, 13, 0, 0, 0)
+  b.emit(ir.ir_mul_f, 15, 2, 13, 0, 0, 0)
+  b.emit(ir.ir_fma_f, 1, 1, 14, 15, 0, 0)
+  b.emit(ir.ir_loop_end, 0, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_max_f, 8, 1, 3, 0, 0, 0)
+  b.emit(ir.ir_min_f, 1, 8, 4, 0, 0, 0)
+  b.emit(ir.ir_store_buf_f, 0, 0, 1, 0, 0, 0)
+  b.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+end
+
+def build_pt_compose(b: Ptr[ir.CorbelIrBuilder]) -> Void
+  b.init(ir.ir_stage_compute, 16, 1, 0, 128)
+  b.set_workgroup(8, 8, 1)
+  k_lo = b.add_const_f32(0.0).to_u16
+  k_hi = b.add_const_f32(64.0).to_u16
+  b.emit(ir.ir_load_in_u, 0, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_load_buf_f, 1, 0, 0, 0, 0, 0)
+  b.emit(ir.ir_load_buf_f, 2, 0, 0, 0, 1, 0)
+  b.emit(ir.ir_load_buf_f, 3, 0, 0, 0, 2, 0)
+  b.emit(ir.ir_load_const_f, 4, 0, 0, 0, 0, k_lo)
+  b.emit(ir.ir_load_const_f, 5, 0, 0, 0, 0, k_hi)
+  b.emit(ir.ir_max_f, 6, 1, 4, 0, 0, 0)
+  b.emit(ir.ir_min_f, 7, 6, 5, 0, 0, 0)
+  b.emit(ir.ir_max_f, 8, 2, 4, 0, 0, 0)
+  b.emit(ir.ir_min_f, 9, 8, 5, 0, 0, 0)
+  b.emit(ir.ir_max_f, 10, 3, 4, 0, 0, 0)
+  b.emit(ir.ir_min_f, 11, 10, 5, 0, 0, 0)
+  b.emit(ir.ir_add_f, 12, 7, 9, 0, 0, 0)
+  b.emit(ir.ir_add_f, 13, 12, 11, 0, 0, 0)
+  b.emit(ir.ir_max_f, 14, 13, 4, 0, 0, 0)
+  b.emit(ir.ir_min_f, 15, 14, 5, 0, 0, 0)
+  b.emit(ir.ir_store_buf_f, 0, 0, 15, 0, 0, 0)
+  b.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+end
+
+def check_verify_seal_and_rdna3(b: Ptr[ir.CorbelIrBuilder], out_buf: Slice[U8], label: String) -> Usize
+  digest = StaticArray[U8, 32].zero()
+  mlen = b.finalize(out_buf, &digest)
+  t.assert(mlen > 64, label)
+  t.assert(has_nonzero_digest(digest), label)
+  mod_slice = out_buf.slice(0, mlen.to_usize)
+  rep = ir_verify.CorbelIrReport.zero()
+  t.assert(ir_verify.verify_corbel_ir(mod_slice, &rep) == abi.corbel_ok, label)
+  t.assert(rep.stage == ir.ir_stage_compute, label)
+  t.assert(rep.buf_reads >= 1, label)
+  t.assert(rep.buf_writes == 1, label)
+
+  # Tampering 1 byte in instruction stream must fail BLAKE3-256 seal check.
+  saved = out_buf[36]
+  out_buf[36] = saved ^ 0x01
+  rep_bad = ir_verify.CorbelIrReport.zero()
+  t.assert(ir_verify.verify_corbel_ir(mod_slice, &rep_bad) == ir.ir_err_bad_seal, label)
+  out_buf[36] = saved
+
+  # Verify gfx1100 wave32 lowering succeeds and terminates with s_endpgm.
+  code = StaticArray[U32, 512].zero()
+  code_len: U32 = 0
+  t.assert(isa.lower_corbel_ir_to_rdna3(mod_slice, &code[0], 512, &code_len) == abi.corbel_ok, label)
+  t.assert(code_len > 0, label)
+  t.assert(code[code_len.to_usize - 1] == 0xBFB00000, label)
+  mlen.to_usize
+end
+
+def test_all_14_corbel_kernels_verify_seal_and_lower() -> Void
+  mod_buf = StaticArray[U8, 4096].zero()
+  b = ir.CorbelIrBuilder.zero()
+
+  build_spatial_upscale(&b)
+  _ = check_verify_seal_and_rdna3(&b, mod_buf.as_slice, "spatial_upscale")
+  build_sharpen(&b)
+  _ = check_verify_seal_and_rdna3(&b, mod_buf.as_slice, "sharpen")
+  build_temporal(&b)
+  _ = check_verify_seal_and_rdna3(&b, mod_buf.as_slice, "temporal")
+  build_framegen(&b)
+  _ = check_verify_seal_and_rdna3(&b, mod_buf.as_slice, "framegen")
+  build_luma_prep(&b)
+  _ = check_verify_seal_and_rdna3(&b, mod_buf.as_slice, "luma_prep")
+  build_reactive_mask(&b)
+  _ = check_verify_seal_and_rdna3(&b, mod_buf.as_slice, "reactive_mask")
+  build_denoise_spec(&b)
+  _ = check_verify_seal_and_rdna3(&b, mod_buf.as_slice, "denoise_spec")
+  build_depth_dilate(&b)
+  _ = check_verify_seal_and_rdna3(&b, mod_buf.as_slice, "depth_dilate")
+  build_optflow_pyr(&b)
+  _ = check_verify_seal_and_rdna3(&b, mod_buf.as_slice, "optflow_pyr")
+  build_pt_probes(&b)
+  _ = check_verify_seal_and_rdna3(&b, mod_buf.as_slice, "pt_probes")
+  build_pt_trace(&b)
+  _ = check_verify_seal_and_rdna3(&b, mod_buf.as_slice, "pt_trace")
+  build_pt_temporal(&b)
+  _ = check_verify_seal_and_rdna3(&b, mod_buf.as_slice, "pt_temporal")
+  build_pt_atrous(&b)
+  _ = check_verify_seal_and_rdna3(&b, mod_buf.as_slice, "pt_atrous")
+  build_pt_compose(&b)
+  _ = check_verify_seal_and_rdna3(&b, mod_buf.as_slice, "pt_compose")
+end
+
+def test_corbel_sw_pixel_checks_and_nan_guards() -> Void
+  mod_buf = StaticArray[U8, 4096].zero()
+  nan_f32: F32 = abi.unpack_f32(0x7FC00000.to_u32)
+  pos_inf: F32 = abi.unpack_f32(0x7F800000.to_u32)
+  b = ir.CorbelIrBuilder.zero()
+
+  # 1. spatial_upscale: normal sqrt, negative, NaN, +Inf
+  build_spatial_upscale(&b)
+  mlen = check_verify_seal_and_rdna3(&b, mod_buf.as_slice, "sw_spatial_upscale")
+  su0 = StaticArray[U8, 16].zero()
+  put_f32(su0.as_slice, 0, 4.0)
+  put_f32(su0.as_slice, 1, -1.0)
+  put_f32(su0.as_slice, 2, nan_f32)
+  put_f32(su0.as_slice, 3, pos_inf)
+  env_su = sw.SwExecEnv.zero()
+  env_su.bufs[0] = sw.SwBufBinding.new(&su0[0], 16)
+  t.assert(sw.dispatch_compute_sw(mod_buf.as_slice.slice(0, mlen), &env_su, 4, 1, 1) == abi.corbel_ok, "su run")
+  t.assert(sw.f32_abs(get_f32(su0.as_slice, 0) - 2.0) < 0.01, "su sqrt(4)==2")
+  t.assert(sw.f32_abs(get_f32(su0.as_slice, 1) - 0.0) < 0.001, "su neg==0")
+  t.assert(sw.f32_abs(get_f32(su0.as_slice, 2) - 0.0) < 0.001, "su nan==0")
+  t.assert(sw.f32_abs(get_f32(su0.as_slice, 3) - 64.0) < 0.05, "su +inf==64")
+
+  # 2. sharpen: edge boost, flat skip, NaN sanitized, extreme gain clamped to 1.15
+  build_sharpen(&b)
+  mlen = check_verify_seal_and_rdna3(&b, mod_buf.as_slice, "sw_sharpen")
+  sc0 = StaticArray[U8, 12].zero()
+  snb = StaticArray[U8, 12].zero()
+  put_f32(sc0.as_slice, 0, 3.0)
+  put_f32(snb.as_slice, 0, 1.0)
+  put_f32(sc0.as_slice, 1, 5.0)
+  put_f32(snb.as_slice, 1, 5.0)
+  put_f32(sc0.as_slice, 2, nan_f32)
+  put_f32(snb.as_slice, 2, 1.0)
+  env_s = sw.SwExecEnv.zero()
+  env_s.bufs[0] = sw.SwBufBinding.new(&sc0[0], 12)
+  env_s.bufs[1] = sw.SwBufBinding.new(&snb[0], 12)
+  env_s.params_f[0] = 0.5
+  t.assert(sw.dispatch_compute_sw(mod_buf.as_slice.slice(0, mlen), &env_s, 3, 1, 1) == abi.corbel_ok, "sharpen run")
+  t.assert(sw.f32_abs(get_f32(sc0.as_slice, 0) - 4.0) < 0.001, "sharpen 3+(3-1)*0.5==4")
+  t.assert(sw.f32_abs(get_f32(sc0.as_slice, 1) - 5.0) < 0.001, "sharpen flat skipped")
+  t.assert(sw.f32_abs(get_f32(sc0.as_slice, 2) - 0.0) < 0.001, "sharpen nan safe")
+
+  # Over-limit gain clamps to 1.15: 3 + (3 - 1) * 1.15 == 5.3
+  put_f32(sc0.as_slice, 0, 3.0)
+  put_f32(snb.as_slice, 0, 1.0)
+  env_s.params_f[0] = 99.0
+  t.assert(sw.dispatch_compute_sw(mod_buf.as_slice.slice(0, mlen), &env_s, 1, 1, 1) == abi.corbel_ok, "sharpen clamp gain")
+  t.assert(sw.f32_abs(get_f32(sc0.as_slice, 0) - 5.3) < 0.001, "sharpen gain clamped to 1.15")
+
+  # 3. temporal: normal blend, partial reactive, disocclusion reset, NaN hist
+  build_temporal(&b)
+  mlen = check_verify_seal_and_rdna3(&b, mod_buf.as_slice, "sw_temporal")
+  tc = StaticArray[U8, 16].zero()
+  th = StaticArray[U8, 16].zero()
+  tr = StaticArray[U8, 16].zero()
+  put_f32(tc.as_slice, 0, 8.0)
+  put_f32(th.as_slice, 0, 0.0)
+  put_f32(tr.as_slice, 0, 0.0)
+  put_f32(tc.as_slice, 1, 8.0)
+  put_f32(th.as_slice, 1, 0.0)
+  put_f32(tr.as_slice, 1, 0.25)
+  put_f32(tc.as_slice, 2, 8.0)
+  put_f32(th.as_slice, 2, 0.0)
+  put_f32(tr.as_slice, 2, 1.0)
+  put_f32(tc.as_slice, 3, 8.0)
+  put_f32(th.as_slice, 3, nan_f32)
+  put_f32(tr.as_slice, 3, 0.0)
+  env_t = sw.SwExecEnv.zero()
+  env_t.bufs[0] = sw.SwBufBinding.new(&tc[0], 16)
+  env_t.bufs[1] = sw.SwBufBinding.new(&th[0], 16)
+  env_t.bufs[2] = sw.SwBufBinding.new(&tr[0], 16)
+  t.assert(sw.dispatch_compute_sw(mod_buf.as_slice.slice(0, mlen), &env_t, 4, 1, 1) == abi.corbel_ok, "temporal run")
+  t.assert(sw.f32_abs(get_f32(tc.as_slice, 0) - 1.0) < 0.001, "temporal blend")
+  t.assert(sw.f32_abs(get_f32(tc.as_slice, 1) - 2.0) < 0.001, "temporal partial reactive 0.25")
+  t.assert(sw.f32_abs(get_f32(tc.as_slice, 2) - 8.0) < 0.001, "temporal disocc reset")
+  t.assert(sw.f32_abs(get_f32(tc.as_slice, 3) - 1.0) < 0.001, "temporal nan hist safe")
+
+  # 4. framegen: midpoint & NaN
+  build_framegen(&b)
+  mlen = check_verify_seal_and_rdna3(&b, mod_buf.as_slice, "sw_framegen")
+  fg0 = StaticArray[U8, 8].zero()
+  fg1 = StaticArray[U8, 8].zero()
+  put_f32(fg0.as_slice, 0, 2.0)
+  put_f32(fg1.as_slice, 0, 6.0)
+  put_f32(fg0.as_slice, 1, nan_f32)
+  put_f32(fg1.as_slice, 1, 4.0)
+  env_fg = sw.SwExecEnv.zero()
+  env_fg.bufs[0] = sw.SwBufBinding.new(&fg0[0], 8)
+  env_fg.bufs[1] = sw.SwBufBinding.new(&fg1[0], 8)
+  t.assert(sw.dispatch_compute_sw(mod_buf.as_slice.slice(0, mlen), &env_fg, 2, 1, 1) == abi.corbel_ok, "framegen run")
+  t.assert(sw.f32_abs(get_f32(fg0.as_slice, 0) - 4.0) < 0.001, "framegen midpoint 4")
+  t.assert(sw.f32_abs(get_f32(fg0.as_slice, 1) - 2.0) < 0.001, "framegen nan safe")
+
+  # 5. luma_prep: Reinhard perceptual compression & bounds
+  build_luma_prep(&b)
+  mlen = check_verify_seal_and_rdna3(&b, mod_buf.as_slice, "sw_luma_prep")
+  lp0 = StaticArray[U8, 12].zero()
+  put_f32(lp0.as_slice, 0, 1.0)
+  put_f32(lp0.as_slice, 1, nan_f32)
+  put_f32(lp0.as_slice, 2, pos_inf)
+  env_lp = sw.SwExecEnv.zero()
+  env_lp.bufs[0] = sw.SwBufBinding.new(&lp0[0], 12)
+  t.assert(sw.dispatch_compute_sw(mod_buf.as_slice.slice(0, mlen), &env_lp, 3, 1, 1) == abi.corbel_ok, "luma_prep run")
+  t.assert(sw.f32_abs(get_f32(lp0.as_slice, 0) - (0.7152 / 1.7152)) < 0.001, "luma_prep reinhard")
+  t.assert(sw.f32_abs(get_f32(lp0.as_slice, 1) - 0.0) < 0.001, "luma_prep nan safe")
+  t.assert(get_f32(lp0.as_slice, 2) > 0.99 and get_f32(lp0.as_slice, 2) <= 1.0, "luma_prep +inf bounded")
+
+  # 6. reactive_mask: threshold & NaN
+  build_reactive_mask(&b)
+  mlen = check_verify_seal_and_rdna3(&b, mod_buf.as_slice, "sw_reactive_mask")
+  rm0 = StaticArray[U8, 12].zero()
+  put_f32(rm0.as_slice, 0, 0.1)
+  put_f32(rm0.as_slice, 1, -0.5)
+  put_f32(rm0.as_slice, 2, nan_f32)
+  env_rm = sw.SwExecEnv.zero()
+  env_rm.bufs[0] = sw.SwBufBinding.new(&rm0[0], 12)
+  t.assert(sw.dispatch_compute_sw(mod_buf.as_slice.slice(0, mlen), &env_rm, 3, 1, 1) == abi.corbel_ok, "reactive run")
+  t.assert(sw.f32_abs(get_f32(rm0.as_slice, 0) - 0.4) < 0.001, "reactive 0.1*4")
+  t.assert(sw.f32_abs(get_f32(rm0.as_slice, 1) - 1.0) < 0.001, "reactive clamp 1")
+  t.assert(sw.f32_abs(get_f32(rm0.as_slice, 2) - 0.0) < 0.001, "reactive nan safe")
+
+  # 7. depth_dilate: min-depth & NaN -> far plane 1.0
+  build_depth_dilate(&b)
+  mlen = check_verify_seal_and_rdna3(&b, mod_buf.as_slice, "sw_depth_dilate")
+  dd0 = StaticArray[U8, 16].zero()
+  dd1 = StaticArray[U8, 16].zero()
+  put_f32(dd0.as_slice, 0, 0.3)
+  put_f32(dd1.as_slice, 0, 0.7)
+  put_f32(dd0.as_slice, 1, 0.5)
+  put_f32(dd1.as_slice, 1, nan_f32)
+  put_f32(dd0.as_slice, 2, nan_f32)
+  put_f32(dd1.as_slice, 2, 0.4)
+  put_f32(dd0.as_slice, 3, -0.2)
+  put_f32(dd1.as_slice, 3, 0.4)
+  env_dd = sw.SwExecEnv.zero()
+  env_dd.bufs[0] = sw.SwBufBinding.new(&dd0[0], 16)
+  env_dd.bufs[1] = sw.SwBufBinding.new(&dd1[0], 16)
+  t.assert(sw.dispatch_compute_sw(mod_buf.as_slice.slice(0, mlen), &env_dd, 4, 1, 1) == abi.corbel_ok, "depth_dilate run")
+  t.assert(sw.f32_abs(get_f32(dd0.as_slice, 0) - 0.3) < 0.001, "dilate min(0.3, 0.7)")
+  t.assert(sw.f32_abs(get_f32(dd0.as_slice, 1) - 0.5) < 0.001, "dilate nan mapped to far 1.0")
+  t.assert(sw.f32_abs(get_f32(dd0.as_slice, 2) - 0.4) < 0.001, "dilate nan lhs safe")
+  t.assert(sw.f32_abs(get_f32(dd0.as_slice, 3) - 0.0) < 0.001, "dilate clamp lo 0")
+
+  # 8. optflow_pyr: damped step, clamp [-256, 256], NaN -> 0
+  build_optflow_pyr(&b)
+  mlen = check_verify_seal_and_rdna3(&b, mod_buf.as_slice, "sw_optflow_pyr")
+  of0 = StaticArray[U8, 12].zero()
+  of1 = StaticArray[U8, 12].zero()
+  put_f32(of0.as_slice, 0, 2.0)
+  put_f32(of1.as_slice, 0, 4.0)
+  put_f32(of0.as_slice, 1, 250.0)
+  put_f32(of1.as_slice, 1, 100.0)
+  put_f32(of0.as_slice, 2, nan_f32)
+  put_f32(of1.as_slice, 2, 4.0)
+  env_of = sw.SwExecEnv.zero()
+  env_of.bufs[0] = sw.SwBufBinding.new(&of0[0], 12)
+  env_of.bufs[1] = sw.SwBufBinding.new(&of1[0], 12)
+  t.assert(sw.dispatch_compute_sw(mod_buf.as_slice.slice(0, mlen), &env_of, 3, 1, 1) == abi.corbel_ok, "optflow_pyr run")
+  t.assert(sw.f32_abs(get_f32(of0.as_slice, 0) - 4.0) < 0.001, "optflow 2 + 4*0.5")
+  t.assert(sw.f32_abs(get_f32(of0.as_slice, 1) - 256.0) < 0.001, "optflow clamped 256")
+  t.assert(sw.f32_abs(get_f32(of0.as_slice, 2) - 2.0) < 0.001, "optflow nan safe")
+
+  # 9. pt_atrous (3-iter loop): edge-avoiding preserves strong edge, filters small noise, guards NaN
+  build_pt_atrous(&b)
+  mlen = check_verify_seal_and_rdna3(&b, mod_buf.as_slice, "sw_pt_atrous")
+  at0 = StaticArray[U8, 16].zero()
+  at1 = StaticArray[U8, 16].zero()
+  put_f32(at0.as_slice, 0, 2.0)
+  put_f32(at1.as_slice, 0, 2.0)
+  put_f32(at0.as_slice, 1, 1.0)
+  put_f32(at1.as_slice, 1, 1.2)
+  put_f32(at0.as_slice, 2, 1.0)
+  put_f32(at1.as_slice, 2, 5.0)
+  put_f32(at0.as_slice, 3, nan_f32)
+  put_f32(at1.as_slice, 3, 2.0)
+  env_at = sw.SwExecEnv.zero()
+  env_at.bufs[0] = sw.SwBufBinding.new(&at0[0], 16)
+  env_at.bufs[1] = sw.SwBufBinding.new(&at1[0], 16)
+  t.assert(sw.dispatch_compute_sw(mod_buf.as_slice.slice(0, mlen), &env_at, 4, 1, 1) == abi.corbel_ok, "atrous run")
+  t.assert(sw.f32_abs(get_f32(at0.as_slice, 0) - 2.0) < 0.001, "atrous flat invariant")
+  small_move = get_f32(at0.as_slice, 1) - 1.0
+  edge_move = get_f32(at0.as_slice, 2) - 1.0
+  t.assert(small_move > 0.08, "atrous smooths small noise")
+  t.assert(edge_move > 0.0 and edge_move < 0.06, "atrous avoids hard edge")
+  t.assert(get_f32(at0.as_slice, 3) >= 0.0 and get_f32(at0.as_slice, 3) <= 2.0, "atrous nan safe")
+
+  # 10. pt_compose (3-buffer): sum, clamp 64, NaN & negative inputs sanitized
+  build_pt_compose(&b)
+  mlen = check_verify_seal_and_rdna3(&b, mod_buf.as_slice, "sw_pt_compose")
+  pc0 = StaticArray[U8, 16].zero()
+  pc1 = StaticArray[U8, 16].zero()
+  pc2 = StaticArray[U8, 16].zero()
+  put_f32(pc0.as_slice, 0, 1.0)
+  put_f32(pc1.as_slice, 0, 2.0)
+  put_f32(pc2.as_slice, 0, 3.0)
+  put_f32(pc0.as_slice, 1, 50.0)
+  put_f32(pc1.as_slice, 1, 20.0)
+  put_f32(pc2.as_slice, 1, 10.0)
+  put_f32(pc0.as_slice, 2, nan_f32)
+  put_f32(pc1.as_slice, 2, 2.0)
+  put_f32(pc2.as_slice, 2, 3.0)
+  put_f32(pc0.as_slice, 3, -5.0)
+  put_f32(pc1.as_slice, 3, 2.0)
+  put_f32(pc2.as_slice, 3, 3.0)
+  env_pc = sw.SwExecEnv.zero()
+  env_pc.bufs[0] = sw.SwBufBinding.new(&pc0[0], 16)
+  env_pc.bufs[1] = sw.SwBufBinding.new(&pc1[0], 16)
+  env_pc.bufs[2] = sw.SwBufBinding.new(&pc2[0], 16)
+  t.assert(sw.dispatch_compute_sw(mod_buf.as_slice.slice(0, mlen), &env_pc, 4, 1, 1) == abi.corbel_ok, "compose run")
+  t.assert(sw.f32_abs(get_f32(pc0.as_slice, 0) - 6.0) < 0.001, "compose 1+2+3==6")
+  t.assert(sw.f32_abs(get_f32(pc0.as_slice, 1) - 64.0) < 0.001, "compose clamp 64")
+  t.assert(sw.f32_abs(get_f32(pc0.as_slice, 2) - 5.0) < 0.001, "compose nan safe")
+  t.assert(sw.f32_abs(get_f32(pc0.as_slice, 3) - 5.0) < 0.001, "compose neg safe")
+
+  # 11. denoise_spec, pt_probes, pt_trace, pt_temporal sanity + NaN guards
+  build_denoise_spec(&b)
+  mlen = check_verify_seal_and_rdna3(&b, mod_buf.as_slice, "sw_denoise_spec")
+  ds0 = StaticArray[U8, 8].zero()
+  ds1 = StaticArray[U8, 8].zero()
+  put_f32(ds0.as_slice, 0, 5.0)
+  put_f32(ds1.as_slice, 0, 0.0)
+  put_f32(ds0.as_slice, 1, 5.0)
+  put_f32(ds1.as_slice, 1, nan_f32)
+  env_ds = sw.SwExecEnv.zero()
+  env_ds.bufs[0] = sw.SwBufBinding.new(&ds0[0], 8)
+  env_ds.bufs[1] = sw.SwBufBinding.new(&ds1[0], 8)
+  t.assert(sw.dispatch_compute_sw(mod_buf.as_slice.slice(0, mlen), &env_ds, 2, 1, 1) == abi.corbel_ok, "denoise_spec run")
+  t.assert(sw.f32_abs(get_f32(ds0.as_slice, 0) - 1.0) < 0.001, "denoise_spec 0.2*5==1")
+  t.assert(sw.f32_abs(get_f32(ds0.as_slice, 1) - 1.0) < 0.001, "denoise_spec nan safe")
+
+  build_pt_probes(&b)
+  mlen = check_verify_seal_and_rdna3(&b, mod_buf.as_slice, "sw_pt_probes")
+  pr0 = StaticArray[U8, 8].zero()
+  pr1 = StaticArray[U8, 8].zero()
+  put_f32(pr0.as_slice, 0, 1.0)
+  put_f32(pr1.as_slice, 0, 21.0)
+  put_f32(pr0.as_slice, 1, nan_f32)
+  put_f32(pr1.as_slice, 1, 20.0)
+  env_pr = sw.SwExecEnv.zero()
+  env_pr.bufs[0] = sw.SwBufBinding.new(&pr0[0], 8)
+  env_pr.bufs[1] = sw.SwBufBinding.new(&pr1[0], 8)
+  t.assert(sw.dispatch_compute_sw(mod_buf.as_slice.slice(0, mlen), &env_pr, 2, 1, 1) == abi.corbel_ok, "pt_probes run")
+  t.assert(sw.f32_abs(get_f32(pr0.as_slice, 0) - 2.0) < 0.001, "pt_probes 0.95+1.05==2")
+  t.assert(sw.f32_abs(get_f32(pr0.as_slice, 1) - 1.0) < 0.001, "pt_probes nan safe")
+
+  build_pt_trace(&b)
+  mlen = check_verify_seal_and_rdna3(&b, mod_buf.as_slice, "sw_pt_trace")
+  tr0 = StaticArray[U8, 16].zero()
+  put_f32(tr0.as_slice, 0, 5.0)
+  put_f32(tr0.as_slice, 1, 25.0)
+  put_f32(tr0.as_slice, 2, nan_f32)
+  put_f32(tr0.as_slice, 3, pos_inf)
+  env_tr = sw.SwExecEnv.zero()
+  env_tr.bufs[0] = sw.SwBufBinding.new(&tr0[0], 16)
+  t.assert(sw.dispatch_compute_sw(mod_buf.as_slice.slice(0, mlen), &env_tr, 4, 1, 1) == abi.corbel_ok, "pt_trace run")
+  t.assert(sw.f32_abs(get_f32(tr0.as_slice, 0) - 5.0) < 0.001, "pt_trace pass")
+  t.assert(sw.f32_abs(get_f32(tr0.as_slice, 1) - 16.0) < 0.001, "pt_trace clamp 16")
+  t.assert(sw.f32_abs(get_f32(tr0.as_slice, 2) - 0.0) < 0.001, "pt_trace nan safe")
+  t.assert(sw.f32_abs(get_f32(tr0.as_slice, 3) - 16.0) < 0.001, "pt_trace +inf safe")
+
+  build_pt_temporal(&b)
+  mlen = check_verify_seal_and_rdna3(&b, mod_buf.as_slice, "sw_pt_temporal")
+  pt0 = StaticArray[U8, 8].zero()
+  pt1 = StaticArray[U8, 8].zero()
+  put_f32(pt0.as_slice, 0, 10.0)
+  put_f32(pt1.as_slice, 0, 0.0)
+  put_f32(pt0.as_slice, 1, 10.0)
+  put_f32(pt1.as_slice, 1, nan_f32)
+  env_pt = sw.SwExecEnv.zero()
+  env_pt.bufs[0] = sw.SwBufBinding.new(&pt0[0], 8)
+  env_pt.bufs[1] = sw.SwBufBinding.new(&pt1[0], 8)
+  t.assert(sw.dispatch_compute_sw(mod_buf.as_slice.slice(0, mlen), &env_pt, 2, 1, 1) == abi.corbel_ok, "pt_temporal run")
+  t.assert(sw.f32_abs(get_f32(pt0.as_slice, 0) - 1.0) < 0.001, "pt_temporal 0.1*10==1")
+  t.assert(sw.f32_abs(get_f32(pt0.as_slice, 1) - 1.0) < 0.001, "pt_temporal nan safe")
+end

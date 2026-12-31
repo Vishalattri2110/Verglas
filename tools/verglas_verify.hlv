@@ -1,0 +1,98 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+#
+# Dual-plane HV ("H Vigil") sandboxed Corbel IR ("CBIR" v1) verifier.
+# Runs inside an OS-locked Target process (--policy=strict, Cap.fs_read scoped
+# strictly to build/shaders/) and verifies full BLAKE3-256 seals plus full
+# Corbel IR structural, register-type, slot-bounds, loop, and fuel checks.
+
+import "std/hv" as hv
+import "std/str" as str
+import "abi" as abi
+import "ir_verify" as ir_verify
+
+meta VerglasShaderWarden
+  on Event.intent_violation(cid, intent_id, dca_state) do |ev|
+    return Action.abort("Verglas verifier denied out-of-policy intent call")
+  end
+
+  on Event.residual_exceeded(cid, res_bits) do |ev|
+    return Action.abort("Verglas verifier denied opaque FFI residual taint")
+  end
+
+  on Event.branch_budget_exceeded(cid, pc_bits) do |ev|
+    return Action.abort("Verglas verifier exceeded control-flow taint budget")
+  end
+end
+
+@[sanitizer]
+@[max_branch_bits(12)]
+def validate_cbir_module(raw: Array[U8]~net_untrusted) -> Result[U32~trusted, HvErr]
+  if raw.len < 64
+    return Result[U32~trusted, HvErr].err(HvErr.sanitize_rejected)
+  end
+  if raw.len > 65536
+    return Result[U32~trusted, HvErr].err(HvErr.sanitize_rejected)
+  end
+  buf = StaticArray[U8, 65536].zero()
+  n = raw.len.declassify_trusted
+  i: Usize = 0
+  while i < n
+    buf[i] = raw[i].declassify_trusted
+    i += 1
+  end
+  rep = ir_verify.CorbelIrReport.zero()
+  rc = ir_verify.verify_corbel_ir(buf.as_slice.slice(0, n), &rep)
+  if rc != abi.corbel_ok
+    return Result[U32~trusted, HvErr].err(HvErr.sanitize_rejected)
+  end
+  Result[U32~trusted, HvErr].ok(rep.insn_count)
+end
+
+def verify_shader_dir() -> Result[U32, HvErr]
+  verified: U32 = 0
+  with_intent(
+    label: "verglas_cbir_verify",
+    caps: [Cap.fs_read],
+    mode: EffectMode.immediate,
+    path_prefix: "build/shaders/",
+    max_ops: 64,
+    auth: CausalAuth.delegated
+  ) do |ctx|
+    names = Fs.list_dir(ctx, "build/shaders")?
+    i: Usize = 0
+    while i < names.len
+      name = names[i]
+      if str.ends_with(name, ".cbir")
+        full_path = "build/shaders/" + name
+        st = Fs.stat(ctx, full_path)?
+        if st.is_dir != 0 or st.size < 64
+          puts("FAIL #{name}: invalid CBIR file size #{st.size}")
+          return Result[U32, HvErr].err(HvErr.sanitize_rejected)
+        end
+        raw = Fs.read_bytes(ctx, full_path)?
+        insns = validate_cbir_module(raw)?
+        puts("PASS #{name} (bytes=#{st.size}, insns=#{insns}, blake3=ok)")
+        verified += 1
+      end
+      i += 1
+    end
+  end
+  if verified == 0
+    puts("FAIL no .cbir artifacts found under build/shaders/")
+    return Result[U32, HvErr].err(HvErr.io_error)
+  end
+  Result[U32, HvErr].ok(verified)
+end
+
+def main() -> I32
+  res = verify_shader_dir()
+  match res
+  when .ok(count)
+    puts("OK   HV sandbox verified #{count} Corbel IR shader(s) with full BLAKE3-256")
+    return 0
+  when .err(e)
+    puts("FAIL HV verifier aborted with HvErr=#{e.to_u16}")
+    return 1
+  end
+end

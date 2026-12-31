@@ -1,0 +1,64 @@
+Verglas
+Copyright 2026 buntatoes
+
+This software is original work licensed under the Apache License, Version 2.0.
+It contains zero third-party source code or vendored shader implementations.
+
+Build-time shader generation and verification tests use the companion `corbel`
+repository (BSD-3-Clause, Copyright 2026 buntatoes,
+https://github.com/hlangdev/corbel).
+
+Algorithms in Verglas are informed by standard published computer graphics and
+numerical analysis literature:
+
+- H. Weyl, "Über die Gleichverteilung von Zahlen mod. Eins," Mathematische
+  Annalen 77(3), 1916.
+- J. H. Halton, "On the efficiency of certain quasi-random sequences of points
+  in evaluating multi-dimensional integrals," Numerische Mathematik 2(1), 1960.
+- E. Catmull and R. Rom, "A Class of Local Interpolating Splines," in Computer
+  Aided Geometric Design, Academic Press, 1974.
+- B. D. Lucas and T. Kanade, "An Iterative Image Registration Technique with an
+  Application to Stereo Vision," IJCAI, 1981.
+- B. K. P. Horn and B. G. Schunck, "Determining Optical Flow," Artificial
+  Intelligence 17(1-3), 1981.
+- T. L. Kay and J. T. Kajiya, "Ray Tracing Complex Scenes," ACM SIGGRAPH
+  Computer Graphics 20(4), 1986.
+- J. Goldsmith and J. Salmon, "Automatic Creation of Object Hierarchies for
+  Ray Tracing," IEEE Computer Graphics and Applications 7(5), 1987.
+- W. Förstner and E. Gülch, "A Fast Operator for Detection and Precise Location
+  of Distinct Points, Corners and Centres of Circular Features," ISPRS, 1987.
+- J. Arvo, "Transforming Axis-Aligned Bounding Boxes," in Graphics Gems,
+  Academic Press, 1990.
+- T. Möller and B. Trumbore, "Fast, Minimum Storage Ray-Triangle Intersection,"
+  Journal of Graphics Tools 2(1), 1997.
+- C. Tomasi and R. Manduchi, "Bilateral Filtering for Gray and Color Images,"
+  IEEE ICCV, 1998.
+- G. Greger, P. Shirley, P. M. Hubbard, and D. P. Greenberg, "The Irradiance
+  Volume," IEEE Computer Graphics and Applications 18(2), 1998.
+- R. Ramamoorthi and P. Hanrahan, "An Efficient Representation for Irradiance
+  Environment Maps," ACM SIGGRAPH, 2001.
+- P.-P. Sloan, J. Kautz, and J. Snyder, "Precomputed Radiance Transfer for
+  Real-Time Rendering in Dynamic, Low-Frequency Lighting Environments," ACM
+  SIGGRAPH, 2002.
+- E. Reinhard, M. Stark, P. Shirley, and J. Ferwerda, "Photographic Tone
+  Reproduction for Digital Images," ACM TOG 21(3), 2002.
+- H. S. Malvar and G. J. Sullivan, "YCoCg-R: A Color Space with RGB
+  Reversibility and Low Dynamic Range," JVT-I014r3, 2003.
+- I. Wald, "On fast Construction of SAH-based Bounding Volume Hierarchies,"
+  IEEE Symposium on Interactive Ray Tracing, 2007.
+- B. Walter, S. R. Marschner, H. Li, and K. E. Torrance, "Microfacet Models
+  for Refraction through Rough Surfaces," EGSR, 2007.
+- D. Nehab, P. V. Sander, J. Lawrence, N. Tatarchuk, and J. R. Isidoro,
+  "Accelerating Real-Time Shading with Reverse Reprojection Caching,"
+  ACM SIGGRAPH/EUROGRAPHICS Graphics Hardware, 2007.
+- A. Kaplanyan, "Light Propagation Volumes in CryEngine 3," ACM SIGGRAPH
+  Courses, 2009.
+- H. Dammertz, D. Sewtz, J. Hanika, and H. P. A. Lensch, "Edge-Avoiding
+  À-Trous Wavelet Transform for Fast Global Illumination Filtering," HPG, 2010.
+- B. Karis, "High-Quality Temporal Supersampling," ACM SIGGRAPH Courses, 2014.
+- SMPTE ST 2084:2014, "High Dynamic Range Electro-Optical Transfer Function of
+  Mastering Reference Displays," SMPTE, 2014.
+- M. Salvi, "An Excursion in Temporal Supersampling," GDC, 2016.
+- E. Heitz, "Sampling the GGX Distribution of Visible Normals," JCGT 7(4), 2018.
+- M. Roberts, "The Unreasonable Effectiveness of Quasirandom Sequences,"
+  Extreme Learning, 2018.

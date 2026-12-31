@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    env:
+      H_VERSION: "0.5.4"
+      H_SHA256: "167e9da86cec164e488a349bacd5e802d50d399d3ff68a5eec799a2cf5c2e9d0"
+      HV_VERSION: "0.1.2"
+      HV_SHA256: "5378a0eb1944843c5edab389aa9faf152ab9c8acc0e6c0144a02148cde0d6021"
+    steps:
+      - name: Check out Verglas
+        uses: actions/checkout@v4
+        with:
+          path: verglas
+
+      - name: Check out companion corbel
+        uses: actions/checkout@v4
+        with:
+          repository: hlangdev/corbel
+          path: corbel
+
+      - name: Install H v0.5.4 toolchain
+        run: |
+          set -eu
+          TAR="/tmp/h-${H_VERSION}-linux-x86_64.tar.gz"
+          curl -fsSL "https://github.com/hlangdev/h-lang/releases/download/v${H_VERSION}/h-${H_VERSION}-linux-x86_64.tar.gz" -o "${TAR}"
+          printf '%s  %s\n' "${H_SHA256}" "${TAR}" | sha256sum -c -
+          tar -xzf "${TAR}" -C /tmp
+          rm -f "${TAR}"
+          echo "/tmp/h-${H_VERSION}-linux-x86_64/bin" >> "$GITHUB_PATH"
+
+      - name: Install HV v0.1.2 toolchain
+        run: |
+          set -eu
+          TAR="/tmp/hv-${HV_VERSION}-linux-x86_64.tar.gz"
+          curl -fsSL "https://github.com/hlangdev/hv-lang/releases/download/v${HV_VERSION}/hv-${HV_VERSION}-linux-x86_64.tar.gz" -o "${TAR}"
+          printf '%s  %s\n' "${HV_SHA256}" "${TAR}" | sha256sum -c -
+          tar -xzf "${TAR}" -C /tmp
+          rm -f "${TAR}"
+          echo "/tmp/hv-${HV_VERSION}-linux-x86_64/bin" >> "$GITHUB_PATH"
+
+      - name: Verify toolchain versions
+        run: |
+          hlc --version
+          hvc --version
+
+      - name: Build freestanding H object and run H unit tests
+        working-directory: verglas
+        run: |
+          make core-obj
+          make test-h
+
+      - name: Run corbel integration tests
+        working-directory: verglas
+        env:
+          CORBEL_DIR: ../corbel
+        run: make test-corbel
+
+      - name: Build Corbel IR shaders and verify under HV sandbox
+        working-directory: verglas
+        env:
+          CORBEL_DIR: ../corbel
+        run: |
+          set -eu
+          make shaders
+          make hv-verify
+          ./build/verglas-verify
+          TAMPER="build/shaders/_tamper_tmp.cbir"
+          trap 'rm -f "${TAMPER}"' EXIT
+          cp build/shaders/verglas_sharpen.cbir "${TAMPER}"
+          printf '\001' | dd of="${TAMPER}" bs=1 seek=36 count=1 conv=notrunc status=none
+          if ./build/verglas-verify >/dev/null 2>&1; then
+            echo "FAIL: HV verifier accepted tampered .cbir shader" >&2
+            exit 1
+          fi
+          echo "OK   HV rejected tampered .cbir shader"
