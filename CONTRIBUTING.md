@@ -1,0 +1,31 @@
+# Contributing to Verglas
+
+This repository is `hlangdev/Verglas`.
+
+## Build
+
+You need `hlc` (the H compiler), `hvc` (the HV compiler), `v` (the V compiler), a C compiler, and a sibling checkout of [`corbel`](https://github.com/hlangdev/corbel) (override with `CORBEL_DIR=/path/to/corbel`).
+
+```bash
+make test
+```
+
+`make test` runs the H core tests, Corbel IR shader generation and checks, C/freestanding builds, V tests and CLI tools, and the HV sandboxed verifier and `HVGM` policy build.
+
+## License
+
+All contributions to **Verglas** (`hlangdev/Verglas`) are submitted under the [Apache License 2.0](LICENSE) (Section 5, Submission of Contributions). By opening a pull request, you confirm your changes are original work (or properly attributed permissive-licensed code) that you have the right to submit under the Apache License 2.0.
+
+Keep dependencies strictly OSI-permissive (Apache-2.0, MIT, BSD-2/3-Clause, ISC, Zlib, Unlicense). Do not include GPL, AGPL, proprietary, or non-commercial code.
+
+## Pull requests
+
+Say what changed and which checks you ran. Keep the change to the files that task needs. Do not add personal names, home paths, or machine names. Email addresses are okay if you are comfortable with having them in the repo forever (otherwise use a noreply address).
+
+Commit messages should say why the change was made, in a sentence or two.
+
+Be nice and respectful.
+
+## Development note
+
+Coding assistants are used for parts of this project; changes are reviewed and tested by humans.
