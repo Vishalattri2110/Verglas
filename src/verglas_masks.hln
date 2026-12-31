@@ -276,6 +276,9 @@ end
 @[nogc]
 def vmask_safe_scalar(x: F32) -> F32
   if vmask_is_finite(x) return x end
+  # +Inf saturates to the F32 scalar cap the RGB inputs already use; -Inf and
+  # NaN collapse to zero so every caller stays finite.
+  if x > 0.0.to_f32 return vmask_scalar_max end
   0.0.to_f32
 end
 
@@ -349,14 +352,16 @@ end
 
 @[nogc]
 def vmask_smoothstep(e0: F32, e1: F32, x: F32) -> F32
-  s0 = vmask_safe_scalar(e0)
-  s1 = vmask_safe_scalar(e1)
-  # +Inf is above any finite edge pair; -Inf and NaN stay at the bottom.
+  # +Inf is above any edge pair; -Inf and NaN stay at the bottom.
   if !vmask_is_finite(x)
     if x > 0.0.to_f32 return 1.0.to_f32 end
-    if x < 0.0.to_f32 return 0.0.to_f32 end
+    return 0.0.to_f32
   end
-  sx = vmask_safe_scalar(x)
+  # Clamp both edges before subtracting so huge opposing edges (for example
+  # -3e38 and 3e38) cannot overflow s1 - s0 into +Inf.
+  s0 = vmask_clampf(vmask_safe_scalar(e0), -vmask_scalar_max, vmask_scalar_max)
+  s1 = vmask_clampf(vmask_safe_scalar(e1), -vmask_scalar_max, vmask_scalar_max)
+  sx = x
   if s1 <= s0
     if sx >= s1 return 1.0.to_f32 else return 0.0.to_f32 end
   end
@@ -443,7 +448,9 @@ def vmask_eval_emissive_r(
   l_avg = 0.25.to_f32 * (vmask_luma_709(c_n) + vmask_luma_709(c_s) + vmask_luma_709(c_w) + vmask_luma_709(c_e))
 
   spike = l_mid / vmask_maxf(l_avg, 0.25.to_f32 * pe)
-  spike_w = vmask_smoothstep(p.hdr_spike_low, p.hdr_spike_high, spike) * 0.85.to_f32
+  spike_lo = vmask_clampf(vmask_safe_scalar(p.hdr_spike_low), -vmask_scalar_max, vmask_scalar_max)
+  spike_hi = vmask_clampf(vmask_safe_scalar(p.hdr_spike_high), -vmask_scalar_max, vmask_scalar_max)
+  spike_w = vmask_smoothstep(spike_lo, spike_hi, spike) * 0.85.to_f32
   hdr_gate = vmask_smoothstep(eff_thresh * 0.75.to_f32, eff_thresh, l_mid)
   extreme_hdr = vmask_smoothstep(eff_thresh * 4.0.to_f32, eff_thresh * 8.0.to_f32, l_mid) * 0.85.to_f32
 
@@ -647,8 +654,9 @@ def vmask_eval_thin_edge_b2(
   thin_depth = 0.0.to_f32
   if ridge_gate > 0.0001.to_f32
     ridge_score = ridge_gate * 0.65.to_f32 + vmask_maxf(lap_x, lap_y) * 0.35.to_f32
-    d_thresh = vmask_maxf(vmask_safe_scalar(p.thin_depth_thresh), 0.0001.to_f32)
-    raw_edge = vmask_smoothstep(d_thresh, d_thresh * 3.0.to_f32, ridge_score)
+    d_thresh = vmask_clampf(vmask_safe_scalar(p.thin_depth_thresh), 0.0001.to_f32, vmask_scalar_max)
+    d_thresh_hi = vmask_minf(d_thresh * 3.0.to_f32, vmask_scalar_max)
+    raw_edge = vmask_smoothstep(d_thresh, d_thresh_hi, ridge_score)
 
     sl_c = vmask_clampf(vmask_safe_scalar(l_c), 0.0.to_f32, vmask_scalar_max)
     sl_n = vmask_clampf(vmask_safe_scalar(l_n), 0.0.to_f32, vmask_scalar_max)
@@ -658,8 +666,10 @@ def vmask_eval_thin_edge_b2(
     l_avg = 0.25.to_f32 * (sl_n + sl_s + sl_w + sl_e)
     l_lap = vmask_absf(sl_n + sl_s + sl_w + sl_e - 4.0.to_f32 * sl_c) * 0.25.to_f32
     l_contrast = l_lap / vmask_maxf(vmask_maxf(sl_c, l_avg), 0.08.to_f32 * pe)
-    l_thresh = vmask_maxf(vmask_safe_scalar(p.thin_luma_thresh), 0.0001.to_f32)
-    luma_w = vmask_mix(0.45.to_f32, 1.0.to_f32, vmask_smoothstep(l_thresh * 0.5.to_f32, l_thresh * 2.5.to_f32, l_contrast))
+    l_thresh = vmask_clampf(vmask_safe_scalar(p.thin_luma_thresh), 0.0001.to_f32, vmask_scalar_max)
+    l_thresh_lo = vmask_minf(l_thresh * 0.5.to_f32, vmask_scalar_max)
+    l_thresh_hi = vmask_minf(l_thresh * 2.5.to_f32, vmask_scalar_max)
+    luma_w = vmask_mix(0.45.to_f32, 1.0.to_f32, vmask_smoothstep(l_thresh_lo, l_thresh_hi, l_contrast))
     thin_depth = raw_edge * luma_w * vmask_safe_clamp01(p.thin_strength)
   end
 

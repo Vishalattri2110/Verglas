@@ -253,6 +253,8 @@ def test_smoothstep_keeps_infinite_inputs_monotone() -> Void
   t.assert(vm.vmask_smoothstep(1.0.to_f32, 2.0.to_f32, f32_pos_inf()) == 1.0.to_f32, "+Inf maps to the upper edge")
   t.assert(vm.vmask_smoothstep(1.0.to_f32, 2.0.to_f32, f32_neg_inf()) == 0.0.to_f32, "-Inf maps to the lower edge")
   t.assert(vm.vmask_smoothstep(1.0.to_f32, 2.0.to_f32, 1.5.to_f32) == 0.5.to_f32, "midpoint stays 0.5")
+  t.assert(vm.vmask_smoothstep(-2.0.to_f32, -1.0.to_f32, f32_nan()) == 0.0.to_f32, "NaN stays at the bottom below zero")
+  t.assert(vm.vmask_smoothstep(-1.0.to_f32, 1.0.to_f32, f32_nan()) == 0.0.to_f32, "NaN stays at the bottom across zero")
 end
 
 def test_hdr_threshold_overflow_stays_silent_on_black() -> Void
@@ -278,4 +280,75 @@ def test_thin_edge_luma_overflow_keeps_luma_weight() -> Void
     0.0.to_f32, 0.0.to_f32, 0.0.to_f32, &pc
   )
   t.assert(b_wire >= 0.85.to_f32 and b_wire <= 0.91.to_f32, "neighbour lumas near the F32 limit keep the full luma weight")
+end
+
+def test_positive_inf_hdr_and_luma_inputs() -> Void
+  pc = vm.vmask_push_default(1280, 720, 1920, 1080)
+  pinf = f32_pos_inf()
+
+  # +Inf HDR threshold is the cap, not the most sensitive 0.25 threshold.
+  pc_inf = pc
+  pc_inf.hdr_threshold = pinf
+  rgb = vm.VerglasRgb { r: 2.5.to_f32, g: 2.5.to_f32, b: 2.5.to_f32 }
+  r_inf = vm.vmask_eval_emissive_r(rgb, rgb, rgb, rgb, rgb, 0.0.to_f32, &pc_inf)
+  t.assert(r_inf == 0.0.to_f32, "+Inf HDR threshold stays silent on a uniform 2.5 pixel")
+
+  # +Inf neighbour lumas saturate at the scalar cap and keep the full luma weight.
+  n = pc.near_plane
+  f = pc.far_plane
+  d_wire = raw_depth_from_linear(12.0.to_f32, n, f, false)
+  d_sky = raw_depth_from_linear(120.0.to_f32, n, f, false)
+  b_inf = vm.vmask_eval_thin_edge_b(
+    d_wire,
+    d_wire, d_wire, d_sky, d_sky,
+    0.08.to_f32, pinf, pinf, pinf, pinf,
+    0.0.to_f32, 0.0.to_f32, 0.0.to_f32, &pc
+  )
+  t.assert(b_inf >= 0.85.to_f32 and b_inf <= 0.91.to_f32, "+Inf luma neighbours keep the full luma weight")
+end
+
+def test_sibling_thresholds_and_edge_differences_stay_finite() -> Void
+  pc = vm.vmask_push_default(1280, 720, 1920, 1080)
+  n = pc.near_plane
+  f = pc.far_plane
+  d_wire = raw_depth_from_linear(12.0.to_f32, n, f, false)
+  d_sky = raw_depth_from_linear(120.0.to_f32, n, f, false)
+  huge: F32 = bitcast[F32](0x7E967699.to_u32)  # 2e38
+
+  # l_thresh * 2.5 must not overflow into a full-weight edge.
+  pc_luma = pc
+  pc_luma.thin_luma_thresh = huge
+  b_luma = vm.vmask_eval_thin_edge_b(
+    d_wire,
+    d_wire, d_wire, d_sky, d_sky,
+    0.08.to_f32, 0.08.to_f32, 0.08.to_f32, 0.08.to_f32, 0.08.to_f32,
+    0.0.to_f32, 0.0.to_f32, 0.0.to_f32, &pc_luma
+  )
+  t.assert(b_luma > 0.0.to_f32 and b_luma <= 0.45.to_f32, "huge luma threshold falls back to the minimum luma weight")
+
+  # d_thresh * 3.0 must not overflow into a full-weight edge.
+  pc_depth = pc
+  pc_depth.thin_depth_thresh = huge
+  b_depth = vm.vmask_eval_thin_edge_b(
+    d_wire,
+    d_wire, d_wire, d_sky, d_sky,
+    0.08.to_f32, 0.08.to_f32, 0.08.to_f32, 0.85.to_f32, 0.85.to_f32,
+    0.0.to_f32, 0.0.to_f32, 0.0.to_f32, &pc_depth
+  )
+  t.assert(b_depth == 0.0.to_f32, "huge depth threshold suppresses the thin edge")
+
+  # +Inf spike thresholds must not overflow into a full spike weight.
+  pc_spike = pc
+  pc_spike.hdr_spike_low = f32_pos_inf()
+  pc_spike.hdr_spike_high = f32_pos_inf()
+  dark_bg = vm.VerglasRgb { r: 0.2.to_f32, g: 0.2.to_f32, b: 0.2.to_f32 }
+  spark = vm.VerglasRgb { r: 14.0.to_f32, g: 14.0.to_f32, b: 14.0.to_f32 }
+  r_spike = vm.vmask_eval_emissive_r(spark, dark_bg, dark_bg, dark_bg, dark_bg, 0.0.to_f32, &pc_spike)
+  t.assert(r_spike >= 0.0.to_f32 and r_spike <= 0.000001.to_f32, "+Inf spike thresholds suppress the spike weight")
+
+  # Huge opposing smoothstep edges must not overflow s1 - s0.
+  huge_neg: F32 = -huge
+  t.assert(vm.vmask_smoothstep(huge_neg, huge, 0.0.to_f32) == 0.5.to_f32, "huge opposing edges keep the midpoint at 0.5")
+  t.assert(vm.vmask_smoothstep(huge_neg, huge, huge_neg) == 0.0.to_f32, "huge opposing edges stay finite at the lower edge")
+  t.assert(vm.vmask_smoothstep(huge_neg, huge, huge) == 1.0.to_f32, "huge opposing edges stay finite at the upper edge")
 end
