@@ -8,6 +8,8 @@
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-blue.svg" /></a>
 </p>
 
+> **Experimental:** Verglas is early, experimental software. APIs, shaders, and backends are still evolving and should not be treated as production-ready.
+
 Temporal upscaling, frame generation, and hybrid ray tracing written in **H**, **V**, **HV**, and **Corbel IR** (`.cbir`).
 
 ## Architecture
