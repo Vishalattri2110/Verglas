@@ -76,6 +76,9 @@ def test_scaled_extents() -> Void
   check_even_extent(verglas.verglas_scaled_extent(1365, 767, 0), 1365, 767, 1364, 766)
   check_even_extent(verglas.verglas_scaled_extent(128, 96, 5), 128, 96, 64, 64)
   check_even_extent(verglas.verglas_scaled_extent(32, 32, 0), 32, 32, 64, 64)
+
+  # U32-max output clamps to the largest even dimension instead of truncating to 0
+  check_even_extent(verglas.verglas_scaled_extent(0xFFFFFFFF, 1080, 0), 0xFFFFFFFF, 1080, 4294967294, 1080)
 end
 
 def test_halton_sequence() -> Void

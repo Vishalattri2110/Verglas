@@ -26,6 +26,7 @@ def test_push_constant_abi_and_descriptors() -> Void
   t.assert(vdn.vdn_dispatch_groups(960) == 120, "960 / 8 = 120 groups")
   t.assert(vdn.vdn_dispatch_groups(541) == 68, "541 rounds up to 68 groups")
   t.assert(vdn.vdn_dispatch_groups(0) == 0, "0 dimension yields 0 groups")
+  t.assert(vdn.vdn_dispatch_groups(0xFFFFFFF9) == 0x20000000, "near-max dimension does not wrap to 0 groups")
 end
 
 def test_push_builders_and_flags() -> Void
