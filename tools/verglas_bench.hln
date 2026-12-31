@@ -55,6 +55,16 @@ def report_platform() -> Void
   c_printf("platform: %s %s\n", platform_os(), platform_arch())
 end
 
+def bench_base_projection() -> verglas.VerglasMat4
+  proj = verglas.VerglasMat4.zero()
+  proj.m[0] = 1.81066
+  proj.m[5] = 2.41421
+  proj.m[10] = -1.0002
+  proj.m[11] = -1.0
+  proj.m[14] = -0.20002
+  proj
+end
+
 def print_row(label: Ptr[U8], iters: U32, elapsed_ns: I64) -> Void
   ns_f: F64 = elapsed_ns.to_f64
   it_f: F64 = iters.to_f64
@@ -109,14 +119,10 @@ def bench_preset(preset_name: Ptr[U8], out_w: U32, out_h: U32, sink: Ptr[F64]) -
   print_row("verglas_jitter_offset", bench_timed_iters, t1 - t0)
 
   # 3. verglas_apply_jitter_mat4
-  proj = verglas.VerglasMat4.zero()
-  proj.m[0] = 1.81066
-  proj.m[5] = 2.41421
-  proj.m[10] = -1.0002
-  proj.m[11] = -1.0
-  proj.m[14] = -0.20002
+  # Reset projection each iteration so m[8]/m[9] do not accumulate across calls.
   i = 0
   while i < bench_warmup_iters
+    proj = bench_base_projection()
     verglas.verglas_apply_jitter_mat4(&proj, 0.25, -0.125, ren.width, ren.height)
     acc = acc + proj.m[8].to_f64
     i += 1
@@ -124,6 +130,7 @@ def bench_preset(preset_name: Ptr[U8], out_w: U32, out_h: U32, sink: Ptr[F64]) -
   t0 = tm.monotonic_ns()
   i = 0
   while i < bench_timed_iters
+    proj = bench_base_projection()
     verglas.verglas_apply_jitter_mat4(&proj, 0.25, -0.125, ren.width, ren.height)
     acc = acc + proj.m[8].to_f64
     i += 1
@@ -190,7 +197,7 @@ def bench_preset(preset_name: Ptr[U8], out_w: U32, out_h: U32, sink: Ptr[F64]) -
 end
 
 def main() -> I32
-  c_printf("verglas CPU throughput benchmark (H, -O2)\n")
+  c_printf("verglas CPU throughput benchmark (H, -O3)\n")
   report_platform()
   c_printf("warmup=%u timed_fast=%u timed_clamp=%u\n", bench_warmup_iters, bench_timed_iters, bench_clamp_iters)
   sink: F64 = 0.0
