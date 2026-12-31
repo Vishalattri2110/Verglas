@@ -155,6 +155,18 @@ def hp_all_finite(buf: Ptr[F32]) -> Bool
   true
 end
 
+def hp_count_insn_op(b: Ptr[ir.CorbelIrBuilder], op: U8) -> U32
+  n: U32 = 0
+  i: U32 = 0
+  while i < b.insn_count
+    if b.insns[i.to_usize].op == op
+      n += 1
+    end
+    i += 1
+  end
+  n
+end
+
 def test_2d_kernels_verify_and_dilate_foreground_wire() -> Void
   mod_buf = StaticArray[U8, 16384].zero()
   mod_dil = StaticArray[U8, 16384].zero()
@@ -199,6 +211,20 @@ def test_2d_kernels_verify_and_dilate_foreground_wire() -> Void
   t.assert(sw.f32_abs(dil[o21 + 1] - (-2.0)) < 0.001, "dilated mv_y propagated")
   t.assert(sw.f32_abs(dil[o21 + 2] - 0.1) < 0.001, "dilated min depth == 0.1")
   t.assert(sw.f32_abs(dil[o21 + 3] - 1.0) < 0.001, "dilated edge flag == 1.0")
+end
+
+def test_2d_kernels_guard_u32_coordinate_decrements() -> Void
+  b = ir.CorbelIrBuilder.zero()
+
+  # A bare 0u - 1u wraps to 0xFFFFFFFF, which backends that clamp U32 texture
+  # coordinates read as the opposite edge of the image. Every decremented
+  # neighbor coordinate must therefore be guarded by a U32 compare and select.
+  cb2d.build_depth_dilate_2d(&b)
+  t.assert(hp_count_insn_op(&b, ir.ir_cmp_lt_u) >= 2, "dilate guards both coordinate decrements")
+  cb2d.build_sharpen_2d(&b)
+  t.assert(hp_count_insn_op(&b, ir.ir_cmp_lt_u) >= 2, "sharpen guards both coordinate decrements")
+  cb2d.build_temporal_2d(&b)
+  t.assert(hp_count_insn_op(&b, ir.ir_cmp_lt_u) >= 2, "temporal guards both coordinate decrements")
 end
 
 def test_multiframe_hdr_temporal_sharpen_vs_ground_truth() -> Void
