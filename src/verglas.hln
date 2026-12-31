@@ -283,6 +283,25 @@ def vg_sqrt_f32(x: F32) -> F32
   g.to_f32
 end
 
+# Square root that stays in F64: callers with large but finite variances need
+# the result in F64 before any narrowing cast to F32.
+priv @[nogc]
+def vg_sqrt_f64(x: F64) -> F64
+  if !(x > 0.0)
+    return 0.0
+  end
+  bits: U64 = bitcast[U64](x)
+  init_bits: U64 = (bits >> 1) + 0x1FF8000000000000.to_u64
+  g: F64 = bitcast[F64](init_bits)
+  g = 0.5 * (g + x / g)
+  g = 0.5 * (g + x / g)
+  g = 0.5 * (g + x / g)
+  g = 0.5 * (g + x / g)
+  g = 0.5 * (g + x / g)
+  g = 0.5 * (g + x / g)
+  g
+end
+
 priv @[nogc]
 def vg_log2_f32(x: F32) -> F32
   if x <= 0.0 or !vg_isfinite_f32(x)
@@ -887,9 +906,12 @@ def verglas_temporal_clamp_ycocg(
   mu_y: F32 = vg_clamp_f32(mu_y64.to_f32, -vg_f32_max(), vg_f32_max())
   mu_z: F32 = vg_clamp_f32(mu_z64.to_f32, -vg_f32_max(), vg_f32_max())
   g_clamped: F32 = vg_max_f32(gamma, 0.25)
-  ext_x: F32 = vg_clamp_f32(g_clamped * vg_sqrt_f32(var_x64.to_f32), 0.0, vg_f32_max())
-  ext_y: F32 = vg_clamp_f32(g_clamped * vg_sqrt_f32(var_y64.to_f32), 0.0, vg_f32_max())
-  ext_z: F32 = vg_clamp_f32(g_clamped * vg_sqrt_f32(var_z64.to_f32), 0.0, vg_f32_max())
+  # Take the square root in F64 before narrowing: a finite F64 variance can
+  # still overflow F32, which would saturate ext_* and disable clipping.
+  g64: F64 = g_clamped.to_f64
+  ext_x: F32 = vg_clamp_f32((g64 * vg_sqrt_f64(var_x64)).to_f32, 0.0, vg_f32_max())
+  ext_y: F32 = vg_clamp_f32((g64 * vg_sqrt_f64(var_y64)).to_f32, 0.0, vg_f32_max())
+  ext_z: F32 = vg_clamp_f32((g64 * vg_sqrt_f64(var_z64)).to_f32, 0.0, vg_f32_max())
 
   hist_yc: VerglasVec3 = verglas_rgb_to_ycocg(hist_r, hist_g, hist_b)
   clipped: VerglasVec3 = vg_clip_aabb_ray(mu_x, mu_y, mu_z, ext_x, ext_y, ext_z, hist_yc.x, hist_yc.y, hist_yc.z)

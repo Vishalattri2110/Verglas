@@ -409,6 +409,23 @@ def test_temporal_clamp_non_finite_inputs() -> Void
   t.assert(is_finite_f32(big_res.r), "HDR sample r finite")
   t.assert(big_res.r > huge_f32 * 0.9, "HDR sample r keeps magnitude")
   t.assert(is_finite_f32(big_res.blend_weight), "HDR sample blend weight finite")
+
+  # Nonzero variance with a large sample spread: var_*64 is finite in F64 but
+  # overflows F32, so the square root must be taken before narrowing.
+  flt_max: F32 = bitcast[F32](0x7F7FFFFF.to_u32)
+  spread = StaticArray[F32, 6].zero()
+  spread[0] = flt_max
+  spread[1] = 0.0
+  spread[2] = 0.0
+  spread[3] = 0.0
+  spread[4] = 0.0
+  spread[5] = 0.0
+  spread_res: verglas.VerglasColorClampResult = verglas.verglas_temporal_clamp_ycocg(
+    flt_max, 0.0, 0.0, &spread[0], 2, 0.25, 10.0, 10.0, 0.0, 0.0
+  )
+  t.assert(is_finite_f32(spread_res.r), "large spread r finite")
+  t.assert(spread_res.r < flt_max * 0.9, "large spread r clipped")
+  t.assert(spread_res.r > 0.0, "large spread r positive")
 end
 
 def test_build_push_constants() -> Void
