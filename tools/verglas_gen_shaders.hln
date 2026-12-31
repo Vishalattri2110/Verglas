@@ -8,6 +8,7 @@
 import "abi" as abi
 import "ir" as ir
 import "ir_verify" as ir_verify
+import "verglas_cbir_2d" as cb2d
 
 extern "C" def vg_open(path: Ptr[U8], flags: I32, mode: U32) -> I32 = "open"
 extern "C" def vg_read(fd: I32, buf: Ptr[U8], len: Usize) -> I64 = "read"
@@ -107,7 +108,7 @@ end
 
 @[nogc]
 def vg_verify_and_save(dir: Ptr[U8], filename: Ptr[U8], b: Ptr[ir.CorbelIrBuilder]) -> Bool
-  mod_buf = StaticArray[U8, 8192].zero()
+  mod_buf = StaticArray[U8, 16384].zero()
   digest = StaticArray[U8, 32].zero()
   mlen = b.finalize(mod_buf.as_slice, &digest)
   if mlen <= 64
@@ -576,7 +577,15 @@ def main() -> I32
   if !vg_verify_and_save(&out_dir[0], "verglas_pt_atrous.cbir", &b) return 1 end
   build_pt_compose(&b)
   if !vg_verify_and_save(&out_dir[0], "verglas_pt_compose.cbir", &b) return 1 end
+  cb2d.build_depth_dilate_2d(&b)
+  if !vg_verify_and_save(&out_dir[0], "verglas_depth_dilate_2d.cbir", &b) return 1 end
+  cb2d.build_sharpen_2d(&b)
+  if !vg_verify_and_save(&out_dir[0], "verglas_sharpen_2d.cbir", &b) return 1 end
+  cb2d.build_temporal_2d(&b)
+  if !vg_verify_and_save(&out_dir[0], "verglas_temporal_2d.cbir", &b) return 1 end
+  cb2d.build_framegen_2d(&b)
+  if !vg_verify_and_save(&out_dir[0], "verglas_framegen_2d.cbir", &b) return 1 end
 
-  vg_print("OK   emitted and verified 14 Corbel IR shader(s)\n")
+  vg_print("OK   emitted and verified 18 Corbel IR shader(s)\n")
   0
 end

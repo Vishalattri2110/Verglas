@@ -1,0 +1,360 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+#
+# Multi-frame 2D HDR quality and regression suite running Verglas's Corbel IR
+# 2D kernels (depth_dilate_2d, temporal_2d, sharpen_2d, framegen_2d) on
+# corbel-sw against 4x4 supersampled ground-truth frames.
+
+import "std/test" as t
+import "abi" as abi
+import "ir" as ir
+import "ir_verify" as ir_verify
+import "backend_sw" as sw
+import "verglas_cbir_2d" as cb2d
+
+const img_w: U32 = 48
+const img_h: U32 = 48
+const img_px: Usize = 2304
+const img_f32: Usize = 9216
+
+def hp_halton(index: U32, base: U32) -> F32
+  f: F32 = 1.0
+  r: F32 = 0.0
+  i = index
+  while i > 0
+    f = f / base.to_f32
+    r = r + f * (i % base).to_f32
+    i = i / base
+  end
+  r
+end
+
+def hp_set_px(buf: Ptr[F32], x: U32, y: U32, r: F32, g: F32, b: F32, a: F32) -> Void
+  off = (y.to_usize * img_w.to_usize + x.to_usize) * 4
+  buf[off + 0] = r
+  buf[off + 1] = g
+  buf[off + 2] = b
+  buf[off + 3] = a
+end
+
+def hp_shade_scene(sx: F32, sy: F32, shift_x: F32, out_rgb: Ptr[F32], out_d: Ptr[F32]) -> Void
+  # Background gradient + diagonal high-contrast edge + moving bright block.
+  bg_r = 0.12 + 0.08 * (sy / img_h.to_f32)
+  bg_g = 0.16 + 0.06 * (sx / img_w.to_f32)
+  bg_b: F32 = 0.24
+  diag = (sx - shift_x * 0.5) * 0.8 + sy * 0.6
+  if diag > 36.0 && diag < 40.5
+    bg_r = 0.92
+    bg_g = 0.78
+    bg_b = 0.35
+  end
+  d: F32 = 0.9
+  # Moving foreground square (exact horizontal translation shift_x).
+  bx0 = 14.0 + shift_x
+  bx1 = 26.0 + shift_x
+  if sx >= bx0 && sx <= bx1 && sy >= 14.0 && sy <= 28.0
+    bg_r = 0.85
+    bg_g = 0.18
+    bg_b = 0.14
+    d = 0.25
+  end
+  # Crisp 1.2-px vertical foreground wire.
+  wx = 34.0 + shift_x
+  if sx >= wx && sx < wx + 1.2 && sy >= 6.0 && sy <= 42.0
+    bg_r = 0.95
+    bg_g = 0.95
+    bg_b = 1.0
+    d = 0.15
+  end
+  out_rgb[0] = bg_r
+  out_rgb[1] = bg_g
+  out_rgb[2] = bg_b
+  out_d[0] = d
+end
+
+def hp_render_frame(color: Ptr[F32], depth: Ptr[F32], mv: Ptr[F32], shift_x: F32, prev_shift_x: F32, jx: F32, jy: F32, supersample: Bool) -> Void
+  dx = shift_x - prev_shift_x
+  y: U32 = 0
+  while y < img_h
+    x: U32 = 0
+    while x < img_w
+      if supersample
+        ar: F32 = 0.0
+        ag: F32 = 0.0
+        ab: F32 = 0.0
+        rgb = StaticArray[F32, 3].zero()
+        dv: F32 = 0.0
+        sy_i: U32 = 0
+        while sy_i < 4
+          sx_i: U32 = 0
+          while sx_i < 4
+            sx = x.to_f32 + (sx_i.to_f32 + 0.5) * 0.25
+            sy = y.to_f32 + (sy_i.to_f32 + 0.5) * 0.25
+            hp_shade_scene(sx, sy, shift_x, &rgb[0], &dv)
+            ar += rgb[0]
+            ag += rgb[1]
+            ab += rgb[2]
+            sx_i += 1
+          end
+          sy_i += 1
+        end
+        hp_set_px(color, x, y, ar / 16.0, ag / 16.0, ab / 16.0, 1.0)
+      else
+        rgb = StaticArray[F32, 3].zero()
+        dv: F32 = 0.0
+        hp_shade_scene(x.to_f32 + 0.5 + jx, y.to_f32 + 0.5 + jy, shift_x, &rgb[0], &dv)
+        hp_set_px(color, x, y, rgb[0], rgb[1], rgb[2], 1.0)
+        hp_set_px(depth, x, y, dv, 0.0, 0.0, 1.0)
+        mvx: F32 = 0.0
+        if dv < 0.5
+          mvx = dx
+        end
+        hp_set_px(mv, x, y, mvx, 0.0, 0.0, 1.0)
+      end
+      x += 1
+    end
+    y += 1
+  end
+end
+
+def hp_mse_rgb(a: Ptr[F32], b: Ptr[F32]) -> F32
+  sum: F32 = 0.0
+  i: Usize = 0
+  while i < img_px
+    off = i * 4
+    dr = a[off + 0] - b[off + 0]
+    dg = a[off + 1] - b[off + 1]
+    db = a[off + 2] - b[off + 2]
+    sum += dr * dr + dg * dg + db * db
+    i += 1
+  end
+  sum / (img_px.to_f32 * 3.0)
+end
+
+def hp_verify_tamper(b: Ptr[ir.CorbelIrBuilder], buf: Slice[U8], label: String) -> Usize
+  mlen = b.finalize(buf, nil).to_usize
+  t.assert(mlen > 64, label)
+  mod_s = buf.slice(0, mlen)
+  rep = ir_verify.CorbelIrReport.zero()
+  t.assert(ir_verify.verify_corbel_ir(mod_s, &rep) == abi.corbel_ok, label)
+  saved = buf[36]
+  buf[36] = saved ^ 1
+  t.assert(ir_verify.verify_corbel_ir(mod_s, &rep) == ir.ir_err_bad_seal, label)
+  buf[36] = saved
+  mlen
+end
+
+def hp_all_finite(buf: Ptr[F32]) -> Bool
+  i: Usize = 0
+  while i < img_f32
+    if !sw.f32_is_finite(buf[i])
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def test_2d_kernels_verify_and_dilate_foreground_wire() -> Void
+  mod_buf = StaticArray[U8, 16384].zero()
+  mod_dil = StaticArray[U8, 16384].zero()
+  b = ir.CorbelIrBuilder.zero()
+
+  cb2d.build_depth_dilate_2d(&b)
+  ld = hp_verify_tamper(&b, mod_dil.as_slice, "depth_dilate_2d")
+  cb2d.build_sharpen_2d(&b)
+  _ = hp_verify_tamper(&b, mod_buf.as_slice, "sharpen_2d")
+  cb2d.build_temporal_2d(&b)
+  _ = hp_verify_tamper(&b, mod_buf.as_slice, "temporal_2d")
+  cb2d.build_framegen_2d(&b)
+  _ = hp_verify_tamper(&b, mod_buf.as_slice, "framegen_2d")
+
+  # Verify cross-5 foreground-nearest MV dilation propagates the wire's MV to adjacent bg pixel
+  # and maps NaN depth to far plane 1.0.
+  depth = StaticArray[F32, 9216].zero()
+  mv = StaticArray[F32, 9216].zero()
+  dil = StaticArray[F32, 9216].zero()
+  y: U32 = 0
+  while y < img_h
+    x: U32 = 0
+    while x < img_w
+      hp_set_px(&depth[0], x, y, 0.9, 0.0, 0.0, 1.0)
+      hp_set_px(&mv[0], x, y, 0.0, 0.0, 0.0, 1.0)
+      x += 1
+    end
+    y += 1
+  end
+  hp_set_px(&depth[0], 20, 20, 0.1, 0.0, 0.0, 1.0)
+  hp_set_px(&mv[0], 20, 20, 6.0, -2.0, 0.0, 1.0)
+  hp_set_px(&depth[0], 21, 20, abi.unpack_f32(0x7FC00000.to_u32), 0.0, 0.0, 1.0)
+
+  env = sw.SwExecEnv.zero()
+  env.hdr_texs[0] = sw.SwHdrImage2D.new(img_w, img_h, &depth[0], img_f32)
+  env.hdr_texs[1] = sw.SwHdrImage2D.new(img_w, img_h, &mv[0], img_f32)
+  env.hdr_texs[2] = sw.SwHdrImage2D.new(img_w, img_h, &dil[0], img_f32)
+  t.assert(sw.dispatch_compute_sw(mod_dil.as_slice.slice(0, ld), &env, img_w, img_h, 1) == abi.corbel_ok, "dilate dispatch ok")
+  # Neighbor (21, 20) had NaN depth -> treated as 1.0, inherits (20, 20) foreground MV & edge flag.
+  o21 = (20 * img_w.to_usize + 21) * 4
+  t.assert(sw.f32_abs(dil[o21 + 0] - 6.0) < 0.001, "dilated mv_x propagated")
+  t.assert(sw.f32_abs(dil[o21 + 1] - (-2.0)) < 0.001, "dilated mv_y propagated")
+  t.assert(sw.f32_abs(dil[o21 + 2] - 0.1) < 0.001, "dilated min depth == 0.1")
+  t.assert(sw.f32_abs(dil[o21 + 3] - 1.0) < 0.001, "dilated edge flag == 1.0")
+end
+
+def test_multiframe_hdr_temporal_sharpen_vs_ground_truth() -> Void
+  mod_dil = StaticArray[U8, 16384].zero()
+  mod_tmp = StaticArray[U8, 16384].zero()
+  mod_shp = StaticArray[U8, 16384].zero()
+  b = ir.CorbelIrBuilder.zero()
+  cb2d.build_depth_dilate_2d(&b)
+  l_dil = b.finalize(mod_dil.as_slice, nil).to_usize
+  cb2d.build_temporal_2d(&b)
+  l_tmp = b.finalize(mod_tmp.as_slice, nil).to_usize
+  cb2d.build_sharpen_2d(&b)
+  l_shp = b.finalize(mod_shp.as_slice, nil).to_usize
+
+  curr = StaticArray[F32, 9216].zero()
+  hist = StaticArray[F32, 9216].zero()
+  out_t = StaticArray[F32, 9216].zero()
+  out_s = StaticArray[F32, 9216].zero()
+  depth = StaticArray[F32, 9216].zero()
+  mv = StaticArray[F32, 9216].zero()
+  dil = StaticArray[F32, 9216].zero()
+  react = StaticArray[F32, 9216].zero()
+  gt = StaticArray[F32, 9216].zero()
+
+  inv_w = 1.0.to_f32 / (img_w.to_f32 - 1.0)
+  inv_h = 1.0.to_f32 / (img_h.to_f32 - 1.0)
+
+  # Run 6 jittered static-camera frames (accumulating subpixel edges against 4x4 SS ground truth).
+  f: U32 = 0
+  while f < 6
+    jx = hp_halton(f + 1, 2) - 0.5
+    jy = hp_halton(f + 1, 3) - 0.5
+    hp_render_frame(&curr[0], &depth[0], &mv[0], 0.0, 0.0, jx, jy, false)
+
+    env_d = sw.SwExecEnv.zero()
+    env_d.hdr_texs[0] = sw.SwHdrImage2D.new(img_w, img_h, &depth[0], img_f32)
+    env_d.hdr_texs[1] = sw.SwHdrImage2D.new(img_w, img_h, &mv[0], img_f32)
+    env_d.hdr_texs[2] = sw.SwHdrImage2D.new(img_w, img_h, &dil[0], img_f32)
+    t.assert(sw.dispatch_compute_sw(mod_dil.as_slice.slice(0, l_dil), &env_d, img_w, img_h, 1) == abi.corbel_ok, "frame dilate")
+
+    env_t = sw.SwExecEnv.zero()
+    env_t.hdr_texs[0] = sw.SwHdrImage2D.new(img_w, img_h, &curr[0], img_f32)
+    env_t.hdr_texs[1] = sw.SwHdrImage2D.new(img_w, img_h, &hist[0], img_f32)
+    env_t.hdr_texs[2] = sw.SwHdrImage2D.new(img_w, img_h, &dil[0], img_f32)
+    env_t.hdr_texs[3] = sw.SwHdrImage2D.new(img_w, img_h, &react[0], img_f32)
+    env_t.hdr_texs[4] = sw.SwHdrImage2D.new(img_w, img_h, &out_t[0], img_f32)
+    env_t.params_f[0] = inv_w
+    env_t.params_f[1] = inv_h
+    env_t.params_f[2] = 1.0
+    env_t.params_f[3] = 0.2
+    if f == 0
+      env_t.params_f[4] = 1.0
+    else
+      env_t.params_f[4] = 0.0
+    end
+    env_t.params_f[5] = 2.0
+    t.assert(sw.dispatch_compute_sw(mod_tmp.as_slice.slice(0, l_tmp), &env_t, img_w, img_h, 1) == abi.corbel_ok, "frame temporal")
+
+    i: Usize = 0
+    while i < img_f32
+      hist[i] = out_t[i]
+      i += 1
+    end
+    f += 1
+  end
+
+  env_s = sw.SwExecEnv.zero()
+  env_s.hdr_texs[0] = sw.SwHdrImage2D.new(img_w, img_h, &out_t[0], img_f32)
+  env_s.hdr_texs[1] = sw.SwHdrImage2D.new(img_w, img_h, &out_s[0], img_f32)
+  env_s.params_f[0] = 0.35
+  env_s.params_f[1] = 0.015
+  t.assert(sw.dispatch_compute_sw(mod_shp.as_slice.slice(0, l_shp), &env_s, img_w, img_h, 1) == abi.corbel_ok, "sharpen dispatch")
+  t.assert(hp_all_finite(&out_t[0]) && hp_all_finite(&out_s[0]), "all outputs finite")
+
+  hp_render_frame(&gt[0], &depth[0], &mv[0], 0.0, 0.0, 0.0, 0.0, true)
+  mse_raw = hp_mse_rgb(&curr[0], &gt[0])
+  mse_taa = hp_mse_rgb(&out_t[0], &gt[0])
+  mse_shp = hp_mse_rgb(&out_s[0], &gt[0])
+  t.assert(mse_taa < mse_raw, "temporal accumulation reduces error vs 4x4 SS ground truth")
+  t.assert(mse_shp < mse_raw, "sharpened temporal output still beats aliased input")
+end
+
+def test_framegen_2d_beats_naive_blend_and_preserves_ui() -> Void
+  mod_fg = StaticArray[U8, 16384].zero()
+  b = ir.CorbelIrBuilder.zero()
+  cb2d.build_framegen_2d(&b)
+  l_fg = b.finalize(mod_fg.as_slice, nil).to_usize
+
+  prev = StaticArray[F32, 9216].zero()
+  curr = StaticArray[F32, 9216].zero()
+  mid_gt = StaticArray[F32, 9216].zero()
+  mv_p2c = StaticArray[F32, 9216].zero()
+  mv_c2p = StaticArray[F32, 9216].zero()
+  ui = StaticArray[F32, 9216].zero()
+  out_fg = StaticArray[F32, 9216].zero()
+  naive = StaticArray[F32, 9216].zero()
+  dummy = StaticArray[F32, 9216].zero()
+
+  # Moving block translated +4 px from prev (0) to curr (4); ground truth midpoint is +2 px.
+  y: U32 = 0
+  while y < img_h
+    x: U32 = 0
+    while x < img_w
+      p_r: F32 = 0.1
+      c_r: F32 = 0.1
+      m_r: F32 = 0.1
+      if x >= 12 && x < 24 && y >= 14 && y < 34 p_r = 0.9 end
+      if x >= 16 && x < 28 && y >= 14 && y < 34 c_r = 0.9 end
+      if x >= 14 && x < 26 && y >= 14 && y < 34 m_r = 0.9 end
+      hp_set_px(&prev[0], x, y, p_r, p_r * 0.5, 0.1, 1.0)
+      hp_set_px(&curr[0], x, y, c_r, c_r * 0.5, 0.1, 1.0)
+      hp_set_px(&mid_gt[0], x, y, m_r, m_r * 0.5, 0.1, 1.0)
+      hp_set_px(&naive[0], x, y, 0.5 * (p_r + c_r), 0.25 * (p_r + c_r), 0.1, 1.0)
+      if x >= 14 && x < 26 && y >= 14 && y < 34
+        hp_set_px(&mv_p2c[0], x, y, 4.0, 0.0, 0.0, 1.0)
+        hp_set_px(&mv_c2p[0], x, y, -4.0, 0.0, 0.0, 1.0)
+      else
+        hp_set_px(&mv_p2c[0], x, y, 0.0, 0.0, 0.0, 1.0)
+        hp_set_px(&mv_c2p[0], x, y, 0.0, 0.0, 0.0, 1.0)
+      end
+      x += 1
+    end
+    y += 1
+  end
+
+  # Place a static HUD pixel at (20, 20) with distinct color and ui_mask = 1.0.
+  hp_set_px(&curr[0], 20, 20, 0.05, 0.95, 0.15, 1.0)
+  hp_set_px(&ui[0], 20, 20, 0.0, 0.0, 0.0, 1.0)
+  hp_set_px(&mid_gt[0], 20, 20, 0.05, 0.95, 0.15, 1.0)
+  hp_set_px(&naive[0], 20, 20, 0.5 * (prev[(20 * img_w.to_usize + 20) * 4] + 0.05), 0.5 * (prev[(20 * img_w.to_usize + 20) * 4 + 1] + 0.95), 0.1, 1.0)
+
+  env = sw.SwExecEnv.zero()
+  env.hdr_texs[0] = sw.SwHdrImage2D.new(img_w, img_h, &prev[0], img_f32)
+  env.hdr_texs[1] = sw.SwHdrImage2D.new(img_w, img_h, &curr[0], img_f32)
+  env.hdr_texs[2] = sw.SwHdrImage2D.new(img_w, img_h, &mv_p2c[0], img_f32)
+  env.hdr_texs[3] = sw.SwHdrImage2D.new(img_w, img_h, &mv_c2p[0], img_f32)
+  env.hdr_texs[4] = sw.SwHdrImage2D.new(img_w, img_h, &ui[0], img_f32)
+  env.hdr_texs[5] = sw.SwHdrImage2D.new(img_w, img_h, &out_fg[0], img_f32)
+  env.params_f[0] = 1.0.to_f32 / (img_w.to_f32 - 1.0)
+  env.params_f[1] = 1.0.to_f32 / (img_h.to_f32 - 1.0)
+  env.params_f[2] = 0.5
+  t.assert(sw.dispatch_compute_sw(mod_fg.as_slice.slice(0, l_fg), &env, img_w, img_h, 1) == abi.corbel_ok, "framegen_2d dispatch ok")
+  t.assert(hp_all_finite(&out_fg[0]), "framegen_2d all finite")
+
+  mse_naive = hp_mse_rgb(&naive[0], &mid_gt[0])
+  mse_fg = hp_mse_rgb(&out_fg[0], &mid_gt[0])
+  # Disoccluded background strips without depth-based rejection remain blended; interior warped
+  # foreground block matches ground truth exactly, cutting whole-frame MSE roughly in half.
+  t.assert(mse_fg * 1.8 < mse_naive, "motion-compensated framegen_2d clearly beats naive blend")
+  o_edge = (20 * img_w.to_usize + 14) * 4
+  t.assert(sw.f32_abs(out_fg[o_edge + 0] - 0.9) < 0.001, "leading warped edge exact == 0.9")
+
+  # Verify HUD pixel at (20, 20) passed through unwarped.
+  o_ui = (20 * img_w.to_usize + 20) * 4
+  t.assert(sw.f32_abs(out_fg[o_ui + 0] - 0.05) < 0.001, "UI R preserved")
+  t.assert(sw.f32_abs(out_fg[o_ui + 1] - 0.95) < 0.001, "UI G preserved")
+  t.assert(sw.f32_abs(out_fg[o_ui + 2] - 0.15) < 0.001, "UI B preserved")
+  _ = dummy[0]
+end

@@ -73,6 +73,7 @@ test-h:
 
 test-corbel:
 	$(HLC) test --backend c -I src -I $(CORBEL_DIR)/src tests/corbel/verglas_corbel_test.hln
+	$(HLC) test --backend c -I src -I $(CORBEL_DIR)/src tests/corbel/verglas_hdr_pipeline_test.hln
 
 test-v: freestanding
 	$(V) test src/

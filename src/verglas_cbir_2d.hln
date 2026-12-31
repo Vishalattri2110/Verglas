@@ -1,0 +1,647 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+#
+# Multi-tap 2D HDR Corbel IR ("CBIR" v1) compute kernel builders for Verglas:
+# - verglas_depth_dilate_2d.cbir  (cross-5 foreground-nearest velocity dilation)
+# - verglas_sharpen_2d.cbir       (5-tap contrast-damped perceptual Laplacian)
+# - verglas_temporal_2d.cbir      (YCoCg variance clip + Karis + pre-exposure)
+# - verglas_framegen_2d.cbir      (bidirectional motion-compensated interpolation)
+#
+# All algorithms use published textbook / prior-art formulations and run on
+# corbel-sw with exact RGBA32F 2D image loads/stores and bilinear sampling.
+
+import "ir" as ir
+
+@[nogc]
+priv def cb2d_sanitize(b: Ptr[ir.CorbelIrBuilder], dst: U8, src: U8, lo_r: U8, hi_r: U8, tmp: U8) -> Void
+  _ = b.emit(ir.ir_max_f, tmp, src, lo_r, 0, 0, 0)
+  _ = b.emit(ir.ir_min_f, dst, tmp, hi_r, 0, 0, 0)
+end
+
+@[nogc]
+priv def cb2d_sanitize_nan_to(b: Ptr[ir.CorbelIrBuilder], dst: U8, src: U8, fallback_r: U8, lo_r: U8, hi_r: U8, mask_r: U8, tmp: U8) -> Void
+  _ = b.emit(ir.ir_cmp_eq_f, mask_r, src, src, 0, 0, 0)
+  _ = b.emit(ir.ir_select_f, tmp, src, fallback_r, mask_r, 0, 0)
+  _ = b.emit(ir.ir_max_f, tmp, tmp, lo_r, 0, 0, 0)
+  _ = b.emit(ir.ir_min_f, dst, tmp, hi_r, 0, 0, 0)
+end
+
+@[nogc]
+priv def cb2d_luma709(b: Ptr[ir.CorbelIrBuilder], dst: U8, r: U8, g: U8, bl: U8, wr: U8, wg: U8, wb: U8, tmp: U8) -> Void
+  _ = b.emit(ir.ir_mul_f, tmp, r, wr, 0, 0, 0)
+  _ = b.emit(ir.ir_fma_f, tmp, g, wg, tmp, 0, 0)
+  _ = b.emit(ir.ir_fma_f, dst, bl, wb, tmp, 0, 0)
+end
+
+# 1. Cross-5 foreground-nearest depth-dilated motion vector pass.
+#    hdr_tex[0]: depth (R in [0, 1], smaller = nearer, NaN -> 1.0)
+#    hdr_tex[1]: motion vectors (R = mv_x px, G = mv_y px)
+#    hdr_tex[2]: output (R = mv_x, G = mv_y, B = min_depth, A = edge_flag)
+@[nogc]
+def build_depth_dilate_2d(b: Ptr[ir.CorbelIrBuilder]) -> Void
+  b.init(ir.ir_stage_compute, 32, 2, 0, 512)
+  b.set_workgroup(8, 8, 1)
+  k0 = b.add_const_f32(0.0).to_u16
+  k1 = b.add_const_f32(1.0).to_u16
+  k_edge = b.add_const_f32(0.05).to_u16
+  k_mv_lo = b.add_const_f32(-512.0).to_u16
+  k_mv_hi = b.add_const_f32(512.0).to_u16
+
+  # r0=ix, r1=iy, r2=1u, r3=0.0, r4=1.0, r5=edge_thr, r6=mv_lo, r7=mv_hi
+  _ = b.emit(ir.ir_load_in_u, 0, 0, 0, 0, 0, 0)
+  _ = b.emit(ir.ir_load_in_u, 1, 0, 0, 0, 0, 1)
+  _ = b.emit(ir.ir_load_const_u, 2, 0, 0, 0, 0, 1)
+  _ = b.emit(ir.ir_load_const_f, 3, 0, 0, 0, 0, k0)
+  _ = b.emit(ir.ir_load_const_f, 4, 0, 0, 0, 0, k1)
+  _ = b.emit(ir.ir_load_const_f, 5, 0, 0, 0, 0, k_edge)
+  _ = b.emit(ir.ir_load_const_f, 6, 0, 0, 0, 0, k_mv_lo)
+  _ = b.emit(ir.ir_load_const_f, 7, 0, 0, 0, 0, k_mv_hi)
+
+  # r8=best_x, r9=best_y, r10=best_d, r11=max_d
+  _ = b.emit(ir.ir_mov_u, 8, 0, 0, 0, 0, 0)
+  _ = b.emit(ir.ir_mov_u, 9, 1, 0, 0, 0, 0)
+  _ = b.emit(ir.ir_load_hdr_i, 12, 0, 1, 0, 0, 0)
+  cb2d_sanitize_nan_to(b, 10, 12, 4, 3, 4, 16, 17)
+  _ = b.emit(ir.ir_mov_f, 11, 10, 0, 0, 0, 0)
+
+  # Neighbor 1: (ix, iy - 1)
+  _ = b.emit(ir.ir_sub_u, 19, 1, 2, 0, 0, 0)
+  _ = b.emit(ir.ir_load_hdr_i, 12, 0, 19, 0, 0, 0)
+  cb2d_sanitize_nan_to(b, 18, 12, 4, 3, 4, 16, 17)
+  _ = b.emit(ir.ir_cmp_lt_f, 16, 18, 10, 0, 0, 0)
+  _ = b.emit(ir.ir_select_u, 8, 0, 8, 16, 0, 0)
+  _ = b.emit(ir.ir_select_u, 9, 19, 9, 16, 0, 0)
+  _ = b.emit(ir.ir_min_f, 10, 10, 18, 0, 0, 0)
+  _ = b.emit(ir.ir_max_f, 11, 11, 18, 0, 0, 0)
+
+  # Neighbor 2: (ix, iy + 1)
+  _ = b.emit(ir.ir_add_u, 19, 1, 2, 0, 0, 0)
+  _ = b.emit(ir.ir_load_hdr_i, 12, 0, 19, 0, 0, 0)
+  cb2d_sanitize_nan_to(b, 18, 12, 4, 3, 4, 16, 17)
+  _ = b.emit(ir.ir_cmp_lt_f, 16, 18, 10, 0, 0, 0)
+  _ = b.emit(ir.ir_select_u, 8, 0, 8, 16, 0, 0)
+  _ = b.emit(ir.ir_select_u, 9, 19, 9, 16, 0, 0)
+  _ = b.emit(ir.ir_min_f, 10, 10, 18, 0, 0, 0)
+  _ = b.emit(ir.ir_max_f, 11, 11, 18, 0, 0, 0)
+
+  # Neighbor 3: (ix - 1, iy)
+  _ = b.emit(ir.ir_sub_u, 19, 0, 2, 0, 0, 0)
+  _ = b.emit(ir.ir_load_hdr_i, 12, 19, 1, 0, 0, 0)
+  cb2d_sanitize_nan_to(b, 18, 12, 4, 3, 4, 16, 17)
+  _ = b.emit(ir.ir_cmp_lt_f, 16, 18, 10, 0, 0, 0)
+  _ = b.emit(ir.ir_select_u, 8, 19, 8, 16, 0, 0)
+  _ = b.emit(ir.ir_select_u, 9, 1, 9, 16, 0, 0)
+  _ = b.emit(ir.ir_min_f, 10, 10, 18, 0, 0, 0)
+  _ = b.emit(ir.ir_max_f, 11, 11, 18, 0, 0, 0)
+
+  # Neighbor 4: (ix + 1, iy)
+  _ = b.emit(ir.ir_add_u, 19, 0, 2, 0, 0, 0)
+  _ = b.emit(ir.ir_load_hdr_i, 12, 19, 1, 0, 0, 0)
+  cb2d_sanitize_nan_to(b, 18, 12, 4, 3, 4, 16, 17)
+  _ = b.emit(ir.ir_cmp_lt_f, 16, 18, 10, 0, 0, 0)
+  _ = b.emit(ir.ir_select_u, 8, 19, 8, 16, 0, 0)
+  _ = b.emit(ir.ir_select_u, 9, 1, 9, 16, 0, 0)
+  _ = b.emit(ir.ir_min_f, 10, 10, 18, 0, 0, 0)
+  _ = b.emit(ir.ir_max_f, 11, 11, 18, 0, 0, 0)
+
+  # Fetch MV at nearest-depth pixel (r8, r9) and pack output into r20..r23.
+  _ = b.emit(ir.ir_load_hdr_i, 12, 8, 9, 0, 1, 0)
+  cb2d_sanitize_nan_to(b, 20, 12, 3, 6, 7, 16, 17)
+  cb2d_sanitize_nan_to(b, 21, 13, 3, 6, 7, 16, 17)
+  _ = b.emit(ir.ir_mov_f, 22, 10, 0, 0, 0, 0)
+  _ = b.emit(ir.ir_sub_f, 18, 11, 10, 0, 0, 0)
+  _ = b.emit(ir.ir_cmp_gt_f, 16, 18, 5, 0, 0, 0)
+  _ = b.emit(ir.ir_select_f, 23, 4, 3, 16, 0, 0)
+  _ = b.emit(ir.ir_store_hdr_i, 0, 0, 1, 20, 2, 0)
+  _ = b.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+end
+
+# 2. 5-tap contrast-damped perceptual Laplacian sharpener in sqrt HDR space.
+#    hdr_tex[0]: input linear HDR RGBA
+#    hdr_tex[1]: output linear HDR RGBA
+#    param_f[0]: normalized sharpness [0..1]
+#    param_f[1]: noise floor (<= 0 defaults to 0.015)
+@[nogc]
+def build_sharpen_2d(b: Ptr[ir.CorbelIrBuilder]) -> Void
+  b.init(ir.ir_stage_compute, 56, 2, 0, 512)
+  b.set_workgroup(8, 8, 1)
+  k0 = b.add_const_f32(0.0).to_u16
+  k1 = b.add_const_f32(1.0).to_u16
+  k_hdr = b.add_const_f32(64.0).to_u16
+  k_gain = b.add_const_f32(1.15).to_u16
+  k_q = b.add_const_f32(0.25).to_u16
+  k_def_lo = b.add_const_f32(0.015).to_u16
+  k_four = b.add_const_f32(4.0).to_u16
+  k_min_hi = b.add_const_f32(0.06).to_u16
+  k_eps = b.add_const_f32(0.0001).to_u16
+  k_three = b.add_const_f32(3.0).to_u16
+  k_two = b.add_const_f32(2.0).to_u16
+  k_halo = b.add_const_f32(3.5).to_u16
+  k_wr = b.add_const_f32(0.2126).to_u16
+  k_wg = b.add_const_f32(0.7152).to_u16
+  k_wb = b.add_const_f32(0.0722).to_u16
+
+  # r0=ix, r1=iy, r2=1u, r3=0.0, r4=1.0, r5=64.0, r6=wr, r7=wg, r8=wb
+  _ = b.emit(ir.ir_load_in_u, 0, 0, 0, 0, 0, 0)
+  _ = b.emit(ir.ir_load_in_u, 1, 0, 0, 0, 0, 1)
+  _ = b.emit(ir.ir_load_const_u, 2, 0, 0, 0, 0, 1)
+  _ = b.emit(ir.ir_load_const_f, 3, 0, 0, 0, 0, k0)
+  _ = b.emit(ir.ir_load_const_f, 4, 0, 0, 0, 0, k1)
+  _ = b.emit(ir.ir_load_const_f, 5, 0, 0, 0, 0, k_hdr)
+  _ = b.emit(ir.ir_load_const_f, 6, 0, 0, 0, 0, k_wr)
+  _ = b.emit(ir.ir_load_const_f, 7, 0, 0, 0, 0, k_wg)
+  _ = b.emit(ir.ir_load_const_f, 8, 0, 0, 0, 0, k_wb)
+
+  # Center pixel -> r9..r11 (sqrt RGB), r12 (alpha), r13..r15 (min_rgb), r16..r18 (max_rgb),
+  # r19..r21 (sum_n), r22 (min_l), r23 (max_l)
+  _ = b.emit(ir.ir_load_hdr_i, 24, 0, 1, 0, 0, 0)
+  cb2d_sanitize(b, 9, 24, 3, 5, 28)
+  cb2d_sanitize(b, 10, 25, 3, 5, 28)
+  cb2d_sanitize(b, 11, 26, 3, 5, 28)
+  _ = b.emit(ir.ir_mov_f, 12, 27, 0, 0, 0, 0)
+  _ = b.emit(ir.ir_sqrt_f, 9, 9, 0, 0, 0, 0)
+  _ = b.emit(ir.ir_sqrt_f, 10, 10, 0, 0, 0, 0)
+  _ = b.emit(ir.ir_sqrt_f, 11, 11, 0, 0, 0, 0)
+  _ = b.emit(ir.ir_mov_f, 13, 9, 0, 0, 0, 0)
+  _ = b.emit(ir.ir_mov_f, 14, 10, 0, 0, 0, 0)
+  _ = b.emit(ir.ir_mov_f, 15, 11, 0, 0, 0, 0)
+  _ = b.emit(ir.ir_mov_f, 16, 9, 0, 0, 0, 0)
+  _ = b.emit(ir.ir_mov_f, 17, 10, 0, 0, 0, 0)
+  _ = b.emit(ir.ir_mov_f, 18, 11, 0, 0, 0, 0)
+  _ = b.emit(ir.ir_mov_f, 19, 3, 0, 0, 0, 0)
+  _ = b.emit(ir.ir_mov_f, 20, 3, 0, 0, 0, 0)
+  _ = b.emit(ir.ir_mov_f, 21, 3, 0, 0, 0, 0)
+  cb2d_luma709(b, 22, 9, 10, 11, 6, 7, 8, 28)
+  _ = b.emit(ir.ir_mov_f, 23, 22, 0, 0, 0, 0)
+
+  # Fold 4 cardinal neighbors (N, S, W, E)
+  dir: U32 = 0
+  while dir < 4
+    if dir == 0
+      _ = b.emit(ir.ir_sub_u, 29, 1, 2, 0, 0, 0)
+      _ = b.emit(ir.ir_load_hdr_i, 24, 0, 29, 0, 0, 0)
+    elsif dir == 1
+      _ = b.emit(ir.ir_add_u, 29, 1, 2, 0, 0, 0)
+      _ = b.emit(ir.ir_load_hdr_i, 24, 0, 29, 0, 0, 0)
+    elsif dir == 2
+      _ = b.emit(ir.ir_sub_u, 29, 0, 2, 0, 0, 0)
+      _ = b.emit(ir.ir_load_hdr_i, 24, 29, 1, 0, 0, 0)
+    else
+      _ = b.emit(ir.ir_add_u, 29, 0, 2, 0, 0, 0)
+      _ = b.emit(ir.ir_load_hdr_i, 24, 29, 1, 0, 0, 0)
+    end
+    cb2d_sanitize(b, 24, 24, 3, 5, 28)
+    cb2d_sanitize(b, 25, 25, 3, 5, 28)
+    cb2d_sanitize(b, 26, 26, 3, 5, 28)
+    _ = b.emit(ir.ir_sqrt_f, 24, 24, 0, 0, 0, 0)
+    _ = b.emit(ir.ir_sqrt_f, 25, 25, 0, 0, 0, 0)
+    _ = b.emit(ir.ir_sqrt_f, 26, 26, 0, 0, 0, 0)
+    _ = b.emit(ir.ir_min_f, 13, 13, 24, 0, 0, 0)
+    _ = b.emit(ir.ir_min_f, 14, 14, 25, 0, 0, 0)
+    _ = b.emit(ir.ir_min_f, 15, 15, 26, 0, 0, 0)
+    _ = b.emit(ir.ir_max_f, 16, 16, 24, 0, 0, 0)
+    _ = b.emit(ir.ir_max_f, 17, 17, 25, 0, 0, 0)
+    _ = b.emit(ir.ir_max_f, 18, 18, 26, 0, 0, 0)
+    _ = b.emit(ir.ir_add_f, 19, 19, 24, 0, 0, 0)
+    _ = b.emit(ir.ir_add_f, 20, 20, 25, 0, 0, 0)
+    _ = b.emit(ir.ir_add_f, 21, 21, 26, 0, 0, 0)
+    cb2d_luma709(b, 30, 24, 25, 26, 6, 7, 8, 28)
+    _ = b.emit(ir.ir_min_f, 22, 22, 30, 0, 0, 0)
+    _ = b.emit(ir.ir_max_f, 23, 23, 30, 0, 0, 0)
+    dir += 1
+  end
+
+  # local_span = max(max_l - min_l, 0.0) -> r31
+  _ = b.emit(ir.ir_sub_f, 31, 23, 22, 0, 0, 0)
+  _ = b.emit(ir.ir_max_f, 31, 31, 3, 0, 0, 0)
+
+  # noise_lo = param_f[1] > 0 ? param_f[1] : 0.015
+  _ = b.emit(ir.ir_load_param_f, 32, 0, 0, 0, 0, 1)
+  _ = b.emit(ir.ir_load_const_f, 33, 0, 0, 0, 0, k_def_lo)
+  _ = b.emit(ir.ir_cmp_gt_f, 34, 32, 3, 0, 0, 0)
+  _ = b.emit(ir.ir_select_f, 32, 32, 33, 34, 0, 0)
+  _ = b.emit(ir.ir_load_const_f, 35, 0, 0, 0, 0, k_four)
+  _ = b.emit(ir.ir_load_const_f, 36, 0, 0, 0, 0, k_min_hi)
+  _ = b.emit(ir.ir_mul_f, 35, 32, 35, 0, 0, 0)
+  _ = b.emit(ir.ir_max_f, 35, 35, 36, 0, 0, 0)
+  # smoothstep(noise_lo, noise_hi, span) -> r37
+  _ = b.emit(ir.ir_sub_f, 36, 35, 32, 0, 0, 0)
+  _ = b.emit(ir.ir_load_const_f, 38, 0, 0, 0, 0, k_eps)
+  _ = b.emit(ir.ir_max_f, 36, 36, 38, 0, 0, 0)
+  _ = b.emit(ir.ir_sub_f, 37, 31, 32, 0, 0, 0)
+  _ = b.emit(ir.ir_div_f, 37, 37, 36, 0, 0, 0)
+  cb2d_sanitize(b, 37, 37, 3, 4, 28)
+  _ = b.emit(ir.ir_load_const_f, 39, 0, 0, 0, 0, k_three)
+  _ = b.emit(ir.ir_load_const_f, 40, 0, 0, 0, 0, k_two)
+  _ = b.emit(ir.ir_mul_f, 41, 37, 40, 0, 0, 0)
+  _ = b.emit(ir.ir_sub_f, 41, 39, 41, 0, 0, 0)
+  _ = b.emit(ir.ir_mul_f, 42, 37, 37, 0, 0, 0)
+  _ = b.emit(ir.ir_mul_f, 37, 42, 41, 0, 0, 0)
+
+  # halo_damp = 1.0 / (1.0 + 3.5 * span) -> r38
+  _ = b.emit(ir.ir_load_const_f, 43, 0, 0, 0, 0, k_halo)
+  _ = b.emit(ir.ir_fma_f, 43, 31, 43, 4, 0, 0)
+  _ = b.emit(ir.ir_div_f, 38, 4, 43, 0, 0, 0)
+
+  # eff_gain = clamp(param_f[0], 0, 1) * 1.15 * noise_gate * halo_damp -> r44
+  _ = b.emit(ir.ir_load_param_f, 44, 0, 0, 0, 0, 0)
+  cb2d_sanitize(b, 44, 44, 3, 4, 28)
+  _ = b.emit(ir.ir_load_const_f, 45, 0, 0, 0, 0, k_gain)
+  _ = b.emit(ir.ir_mul_f, 44, 44, 45, 0, 0, 0)
+  _ = b.emit(ir.ir_mul_f, 44, 44, 37, 0, 0, 0)
+  _ = b.emit(ir.ir_mul_f, 44, 44, 38, 0, 0, 0)
+
+  # avg = 0.25 * sum_n; out_sqrt = clamp(c + (c - avg) * eff_gain, min_rgb, max_rgb); square back.
+  _ = b.emit(ir.ir_load_const_f, 46, 0, 0, 0, 0, k_q)
+  ch: U32 = 0
+  while ch < 3
+    cr = (9 + ch).to_u8
+    sr = (19 + ch).to_u8
+    mnr = (13 + ch).to_u8
+    mxr = (16 + ch).to_u8
+    dst_r = (48 + ch).to_u8
+    _ = b.emit(ir.ir_mul_f, 47, sr, 46, 0, 0, 0)
+    _ = b.emit(ir.ir_sub_f, 47, cr, 47, 0, 0, 0)
+    _ = b.emit(ir.ir_fma_f, 47, 47, 44, cr, 0, 0)
+    cb2d_sanitize(b, 47, 47, mnr, mxr, 28)
+    _ = b.emit(ir.ir_mul_f, 47, 47, 47, 0, 0, 0)
+    cb2d_sanitize(b, dst_r, 47, 3, 5, 28)
+    ch += 1
+  end
+  _ = b.emit(ir.ir_mov_f, 51, 12, 0, 0, 0, 0)
+  _ = b.emit(ir.ir_store_hdr_i, 0, 0, 1, 48, 1, 0)
+  _ = b.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+end
+
+# 3. 2D temporal accumulation with Karis luma weighting, Malvar-Sullivan YCoCg
+#    cross-5 variance clipping, pre-exposure normalization, and reactive masks.
+#    hdr_tex[0]: current linear HDR RGBA
+#    hdr_tex[1]: previous accumulated linear HDR RGBA
+#    hdr_tex[2]: dilated MV (R=mv_x px, G=mv_y px, B=depth, A=edge_flag)
+#    hdr_tex[3]: reactive mask (R=reactive [0..1], G=transp, B=thin_lock, A=reset)
+#    hdr_tex[4]: output resolved linear HDR RGBA
+#    param_f[0]: inv_wm1 = 1 / max(W - 1, 1)
+#    param_f[1]: inv_hm1 = 1 / max(H - 1, 1)
+#    param_f[2]: pre_exposure_ratio (curr / prev)
+#    param_f[3]: base_curr_weight (e.g. 0.125)
+#    param_f[4]: reset_all (> 0.5 forces reset)
+#    param_f[5]: variance gamma (e.g. 1.25)
+@[nogc]
+def build_temporal_2d(b: Ptr[ir.CorbelIrBuilder]) -> Void
+  b.init(ir.ir_stage_compute, 60, 2, 0, 1024)
+  b.set_workgroup(8, 8, 1)
+  k0 = b.add_const_f32(0.0).to_u16
+  k1 = b.add_const_f32(1.0).to_u16
+  k_hdr = b.add_const_f32(64.0).to_u16
+  k_half = b.add_const_f32(0.5).to_u16
+  k_q = b.add_const_f32(0.25).to_u16
+  k_pe_lo = b.add_const_f32(0.0625).to_u16
+  k_pe_hi = b.add_const_f32(16.0).to_u16
+  k_cw_lo = b.add_const_f32(0.03).to_u16
+  k_rgain = b.add_const_f32(0.85).to_u16
+  k_eps = b.add_const_f32(0.0001).to_u16
+  k_gdef = b.add_const_f32(1.25).to_u16
+  k_ghigh = b.add_const_f32(4.0).to_u16
+  k_wr = b.add_const_f32(0.2126).to_u16
+  k_wg = b.add_const_f32(0.7152).to_u16
+  k_wb = b.add_const_f32(0.0722).to_u16
+
+  # r0=ix, r1=iy, r2=1u, r3=0.0, r4=1.0, r5=64.0, r6=0.5, r7=0.25
+  _ = b.emit(ir.ir_load_in_u, 0, 0, 0, 0, 0, 0)
+  _ = b.emit(ir.ir_load_in_u, 1, 0, 0, 0, 0, 1)
+  _ = b.emit(ir.ir_load_const_u, 2, 0, 0, 0, 0, 1)
+  _ = b.emit(ir.ir_load_const_f, 3, 0, 0, 0, 0, k0)
+  _ = b.emit(ir.ir_load_const_f, 4, 0, 0, 0, 0, k1)
+  _ = b.emit(ir.ir_load_const_f, 5, 0, 0, 0, 0, k_hdr)
+  _ = b.emit(ir.ir_load_const_f, 6, 0, 0, 0, 0, k_half)
+  _ = b.emit(ir.ir_load_const_f, 7, 0, 0, 0, 0, k_q)
+
+  # Load dilated MV (hdr_tex[2]) and compute reprojected UV -> r8=u, r9=v, r10=oob_flag
+  _ = b.emit(ir.ir_load_hdr_i, 40, 0, 1, 0, 2, 0)
+  _ = b.emit(ir.ir_u2f, 8, 0, 0, 0, 0, 0)
+  _ = b.emit(ir.ir_u2f, 9, 1, 0, 0, 0, 0)
+  _ = b.emit(ir.ir_load_const_f, 46, 0, 0, 0, 0, k_hdr)
+  _ = b.emit(ir.ir_neg_f, 47, 46, 0, 0, 0, 0)
+  cb2d_sanitize_nan_to(b, 40, 40, 3, 47, 46, 48, 49)
+  cb2d_sanitize_nan_to(b, 41, 41, 3, 47, 46, 48, 49)
+  _ = b.emit(ir.ir_sub_f, 8, 8, 40, 0, 0, 0)
+  _ = b.emit(ir.ir_sub_f, 9, 9, 41, 0, 0, 0)
+  _ = b.emit(ir.ir_load_param_f, 44, 0, 0, 0, 0, 0)
+  _ = b.emit(ir.ir_load_param_f, 45, 0, 0, 0, 0, 1)
+  _ = b.emit(ir.ir_mul_f, 8, 8, 44, 0, 0, 0)
+  _ = b.emit(ir.ir_mul_f, 9, 9, 45, 0, 0, 0)
+  _ = b.emit(ir.ir_cmp_lt_f, 10, 8, 3, 0, 0, 0)
+  _ = b.emit(ir.ir_cmp_gt_f, 48, 8, 4, 0, 0, 0)
+  _ = b.emit(ir.ir_or_u, 10, 10, 48, 0, 0, 0)
+  _ = b.emit(ir.ir_cmp_lt_f, 48, 9, 3, 0, 0, 0)
+  _ = b.emit(ir.ir_or_u, 10, 10, 48, 0, 0, 0)
+  _ = b.emit(ir.ir_cmp_gt_f, 48, 9, 4, 0, 0, 0)
+  _ = b.emit(ir.ir_or_u, 10, 10, 48, 0, 0, 0)
+
+  # Sample history via bilinear hdr_tex[1], apply sanitized pre-exposure ratio -> r11..r13
+  _ = b.emit(ir.ir_sample_hdr, 40, 8, 9, 0, 1, 0)
+  _ = b.emit(ir.ir_load_param_f, 44, 0, 0, 0, 0, 2)
+  _ = b.emit(ir.ir_load_const_f, 45, 0, 0, 0, 0, k_pe_lo)
+  _ = b.emit(ir.ir_load_const_f, 46, 0, 0, 0, 0, k_pe_hi)
+  cb2d_sanitize_nan_to(b, 44, 44, 4, 45, 46, 48, 49)
+  cb2d_sanitize(b, 11, 40, 3, 5, 49)
+  cb2d_sanitize(b, 12, 41, 3, 5, 49)
+  cb2d_sanitize(b, 13, 42, 3, 5, 49)
+  _ = b.emit(ir.ir_mul_f, 11, 11, 44, 0, 0, 0)
+  _ = b.emit(ir.ir_mul_f, 12, 12, 44, 0, 0, 0)
+  _ = b.emit(ir.ir_mul_f, 13, 13, 44, 0, 0, 0)
+  cb2d_sanitize(b, 11, 11, 3, 5, 49)
+  cb2d_sanitize(b, 12, 12, 3, 5, 49)
+  cb2d_sanitize(b, 13, 13, 3, 5, 49)
+
+  # Load reactive mask (hdr_tex[3]): r14=reactive, r15=reset_flag_u
+  _ = b.emit(ir.ir_load_hdr_i, 40, 0, 1, 0, 3, 0)
+  cb2d_sanitize(b, 14, 40, 3, 4, 49)
+  _ = b.emit(ir.ir_cmp_gt_f, 15, 43, 6, 0, 0, 0)
+  _ = b.emit(ir.ir_or_u, 15, 15, 10, 0, 0, 0)
+  _ = b.emit(ir.ir_load_param_f, 44, 0, 0, 0, 0, 4)
+  _ = b.emit(ir.ir_cmp_gt_f, 48, 44, 6, 0, 0, 0)
+  _ = b.emit(ir.ir_or_u, 15, 15, 48, 0, 0, 0)
+
+  # Accumulate Karis-weighted YCoCg moments across cross-5 taps:
+  # r16..r18 = curr center RGB
+  # r19..r21 = m1 (Y, Co, Cg), r22..r24 = m2 (Y^2, Co^2, Cg^2), r25 = sum_w
+  _ = b.emit(ir.ir_mov_f, 19, 3, 0, 0, 0, 0)
+  _ = b.emit(ir.ir_mov_f, 20, 3, 0, 0, 0, 0)
+  _ = b.emit(ir.ir_mov_f, 21, 3, 0, 0, 0, 0)
+  _ = b.emit(ir.ir_mov_f, 22, 3, 0, 0, 0, 0)
+  _ = b.emit(ir.ir_mov_f, 23, 3, 0, 0, 0, 0)
+  _ = b.emit(ir.ir_mov_f, 24, 3, 0, 0, 0, 0)
+  _ = b.emit(ir.ir_mov_f, 25, 3, 0, 0, 0, 0)
+  _ = b.emit(ir.ir_load_const_f, 26, 0, 0, 0, 0, k_wr)
+  _ = b.emit(ir.ir_load_const_f, 27, 0, 0, 0, 0, k_wg)
+  _ = b.emit(ir.ir_load_const_f, 28, 0, 0, 0, 0, k_wb)
+
+  tap: U32 = 0
+  while tap < 5
+    if tap == 0
+      _ = b.emit(ir.ir_load_hdr_i, 40, 0, 1, 0, 0, 0)
+    elsif tap == 1
+      _ = b.emit(ir.ir_sub_u, 48, 1, 2, 0, 0, 0)
+      _ = b.emit(ir.ir_load_hdr_i, 40, 0, 48, 0, 0, 0)
+    elsif tap == 2
+      _ = b.emit(ir.ir_add_u, 48, 1, 2, 0, 0, 0)
+      _ = b.emit(ir.ir_load_hdr_i, 40, 0, 48, 0, 0, 0)
+    elsif tap == 3
+      _ = b.emit(ir.ir_sub_u, 48, 0, 2, 0, 0, 0)
+      _ = b.emit(ir.ir_load_hdr_i, 40, 48, 1, 0, 0, 0)
+    else
+      _ = b.emit(ir.ir_add_u, 48, 0, 2, 0, 0, 0)
+      _ = b.emit(ir.ir_load_hdr_i, 40, 48, 1, 0, 0, 0)
+    end
+    cb2d_sanitize(b, 40, 40, 3, 5, 49)
+    cb2d_sanitize(b, 41, 41, 3, 5, 49)
+    cb2d_sanitize(b, 42, 42, 3, 5, 49)
+    if tap == 0
+      _ = b.emit(ir.ir_mov_f, 16, 40, 0, 0, 0, 0)
+      _ = b.emit(ir.ir_mov_f, 17, 41, 0, 0, 0, 0)
+      _ = b.emit(ir.ir_mov_f, 18, 42, 0, 0, 0, 0)
+    end
+    # Karis weight w = 1 / (1 + luma) -> r44
+    cb2d_luma709(b, 44, 40, 41, 42, 26, 27, 28, 49)
+    _ = b.emit(ir.ir_add_f, 44, 44, 4, 0, 0, 0)
+    _ = b.emit(ir.ir_div_f, 44, 4, 44, 0, 0, 0)
+    # YCoCg (Malvar-Sullivan 2003): Y=0.25r+0.5g+0.25b, Co=0.5r-0.5b, Cg=-0.25r+0.5g-0.25b
+    _ = b.emit(ir.ir_add_f, 45, 40, 42, 0, 0, 0)       # r + b
+    _ = b.emit(ir.ir_mul_f, 46, 45, 7, 0, 0, 0)        # 0.25*(r+b)
+    _ = b.emit(ir.ir_fma_f, 50, 41, 6, 46, 0, 0)       # Y
+    _ = b.emit(ir.ir_sub_f, 51, 40, 42, 0, 0, 0)
+    _ = b.emit(ir.ir_mul_f, 51, 51, 6, 0, 0, 0)        # Co
+    _ = b.emit(ir.ir_fma_f, 52, 41, 6, 3, 0, 0)
+    _ = b.emit(ir.ir_sub_f, 52, 52, 46, 0, 0, 0)       # Cg
+    # Accumulate m1, m2, sum_w
+    _ = b.emit(ir.ir_fma_f, 19, 50, 44, 19, 0, 0)
+    _ = b.emit(ir.ir_fma_f, 20, 51, 44, 20, 0, 0)
+    _ = b.emit(ir.ir_fma_f, 21, 52, 44, 21, 0, 0)
+    _ = b.emit(ir.ir_mul_f, 50, 50, 50, 0, 0, 0)
+    _ = b.emit(ir.ir_mul_f, 51, 51, 51, 0, 0, 0)
+    _ = b.emit(ir.ir_mul_f, 52, 52, 52, 0, 0, 0)
+    _ = b.emit(ir.ir_fma_f, 22, 50, 44, 22, 0, 0)
+    _ = b.emit(ir.ir_fma_f, 23, 51, 44, 23, 0, 0)
+    _ = b.emit(ir.ir_fma_f, 24, 52, 44, 24, 0, 0)
+    _ = b.emit(ir.ir_add_f, 25, 25, 44, 0, 0, 0)
+    tap += 1
+  end
+
+  # Normalize mean & variance, read gamma (param_f[5], default 1.25).
+  _ = b.emit(ir.ir_load_const_f, 44, 0, 0, 0, 0, k_eps)
+  _ = b.emit(ir.ir_max_f, 25, 25, 44, 0, 0, 0)
+  _ = b.emit(ir.ir_div_f, 25, 4, 25, 0, 0, 0)
+  _ = b.emit(ir.ir_load_param_f, 29, 0, 0, 0, 0, 5)
+  _ = b.emit(ir.ir_load_const_f, 30, 0, 0, 0, 0, k_gdef)
+  _ = b.emit(ir.ir_load_const_f, 31, 0, 0, 0, 0, k_ghigh)
+  _ = b.emit(ir.ir_cmp_gt_f, 48, 29, 3, 0, 0, 0)
+  _ = b.emit(ir.ir_select_f, 29, 29, 30, 48, 0, 0)
+  cb2d_sanitize(b, 29, 29, 3, 31, 49)
+
+  # Convert history RGB (r11..r13) -> YCoCg (r32..r34), then clip per channel to [mu-g*sd, mu+g*sd].
+  _ = b.emit(ir.ir_add_f, 45, 11, 13, 0, 0, 0)
+  _ = b.emit(ir.ir_mul_f, 46, 45, 7, 0, 0, 0)
+  _ = b.emit(ir.ir_fma_f, 32, 12, 6, 46, 0, 0)         # hY
+  _ = b.emit(ir.ir_sub_f, 33, 11, 13, 0, 0, 0)
+  _ = b.emit(ir.ir_mul_f, 33, 33, 6, 0, 0, 0)          # hCo
+  _ = b.emit(ir.ir_mul_f, 34, 12, 6, 0, 0, 0)
+  _ = b.emit(ir.ir_sub_f, 34, 34, 46, 0, 0, 0)         # hCg
+
+  ch: U32 = 0
+  while ch < 3
+    m1r = (19 + ch).to_u8
+    m2r = (22 + ch).to_u8
+    hr = (32 + ch).to_u8
+    _ = b.emit(ir.ir_mul_f, 45, m1r, 25, 0, 0, 0)      # mu
+    _ = b.emit(ir.ir_mul_f, 46, m2r, 25, 0, 0, 0)      # e2
+    _ = b.emit(ir.ir_mul_f, 47, 45, 45, 0, 0, 0)       # mu^2
+    _ = b.emit(ir.ir_sub_f, 46, 46, 47, 0, 0, 0)       # var
+    _ = b.emit(ir.ir_max_f, 46, 46, 3, 0, 0, 0)
+    _ = b.emit(ir.ir_sqrt_f, 46, 46, 0, 0, 0, 0)       # sigma
+    _ = b.emit(ir.ir_mul_f, 46, 46, 29, 0, 0, 0)       # gamma * sigma
+    _ = b.emit(ir.ir_sub_f, 47, 45, 46, 0, 0, 0)       # lo
+    _ = b.emit(ir.ir_add_f, 45, 45, 46, 0, 0, 0)       # hi
+    cb2d_sanitize(b, hr, hr, 47, 45, 49)
+    ch += 1
+  end
+
+  # Convert clipped history YCoCg (r32..r34) back to linear RGB (r11..r13)
+  _ = b.emit(ir.ir_sub_f, 45, 32, 34, 0, 0, 0)         # Y - Cg
+  _ = b.emit(ir.ir_add_f, 11, 45, 33, 0, 0, 0)         # R
+  _ = b.emit(ir.ir_add_f, 12, 32, 34, 0, 0, 0)         # G
+  _ = b.emit(ir.ir_sub_f, 13, 45, 33, 0, 0, 0)         # B
+  cb2d_sanitize(b, 11, 11, 3, 5, 49)
+  cb2d_sanitize(b, 12, 12, 3, 5, 49)
+  cb2d_sanitize(b, 13, 13, 3, 5, 49)
+
+  # Compute blend weight cw = max(clamp(base_cw, 0.03, 1), reactive * 0.85), forced to 1.0 on reset.
+  _ = b.emit(ir.ir_load_param_f, 35, 0, 0, 0, 0, 3)
+  _ = b.emit(ir.ir_load_const_f, 45, 0, 0, 0, 0, k_cw_lo)
+  cb2d_sanitize_nan_to(b, 35, 35, 45, 45, 4, 48, 49)
+  _ = b.emit(ir.ir_load_const_f, 46, 0, 0, 0, 0, k_rgain)
+  _ = b.emit(ir.ir_mul_f, 47, 14, 46, 0, 0, 0)
+  _ = b.emit(ir.ir_max_f, 35, 35, 47, 0, 0, 0)
+  _ = b.emit(ir.ir_select_f, 35, 4, 35, 15, 0, 0)
+  _ = b.emit(ir.ir_sub_f, 36, 4, 35, 0, 0, 0)         # hw = 1 - cw
+
+  # Write blended HDR color to r52..r55 -> hdr_tex[4]
+  _ = b.emit(ir.ir_mul_f, 45, 11, 36, 0, 0, 0)
+  _ = b.emit(ir.ir_fma_f, 52, 16, 35, 45, 0, 0)
+  _ = b.emit(ir.ir_mul_f, 45, 12, 36, 0, 0, 0)
+  _ = b.emit(ir.ir_fma_f, 53, 17, 35, 45, 0, 0)
+  _ = b.emit(ir.ir_mul_f, 45, 13, 36, 0, 0, 0)
+  _ = b.emit(ir.ir_fma_f, 54, 18, 35, 45, 0, 0)
+  cb2d_sanitize(b, 52, 52, 3, 5, 49)
+  cb2d_sanitize(b, 53, 53, 3, 5, 49)
+  cb2d_sanitize(b, 54, 54, 3, 5, 49)
+  _ = b.emit(ir.ir_mov_f, 55, 4, 0, 0, 0, 0)
+  _ = b.emit(ir.ir_store_hdr_i, 0, 0, 1, 52, 4, 0)
+  _ = b.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+end
+
+# 4. Bidirectional motion-compensated frame interpolation with OOB hole-fill,
+#    forward-backward consistency gating, and UI/HUD exclusion.
+#    Sign convention: mv_p2c = (curr - prev) px; mv_c2p = (prev - curr) px.
+#    hdr_tex[0]: prev linear HDR RGBA (frame N)
+#    hdr_tex[1]: curr linear HDR RGBA (frame N+1)
+#    hdr_tex[2]: mv_p2c (R=dx, G=dy in px)
+#    hdr_tex[3]: mv_c2p (R=dx, G=dy in px)
+#    hdr_tex[4]: ui_reactive (R=reactive [0..1], A=ui_mask [0..1])
+#    hdr_tex[5]: output interpolated linear HDR RGBA
+#    param_f[0]: inv_wm1
+#    param_f[1]: inv_hm1
+#    param_f[2]: interp_t (default 0.5)
+@[nogc]
+def build_framegen_2d(b: Ptr[ir.CorbelIrBuilder]) -> Void
+  b.init(ir.ir_stage_compute, 56, 2, 0, 512)
+  b.set_workgroup(8, 8, 1)
+  k0 = b.add_const_f32(0.0).to_u16
+  k1 = b.add_const_f32(1.0).to_u16
+  k_hdr = b.add_const_f32(64.0).to_u16
+  k_half = b.add_const_f32(0.5).to_u16
+  k_mv_hi = b.add_const_f32(512.0).to_u16
+  k_fb_scale = b.add_const_f32(0.25).to_u16
+
+  # r0=ix, r1=iy, r2=0.0, r3=1.0, r4=64.0, r5=0.5, r6=inv_wm1, r7=inv_hm1, r8=t, r9=1-t
+  _ = b.emit(ir.ir_load_in_u, 0, 0, 0, 0, 0, 0)
+  _ = b.emit(ir.ir_load_in_u, 1, 0, 0, 0, 0, 1)
+  _ = b.emit(ir.ir_load_const_f, 2, 0, 0, 0, 0, k0)
+  _ = b.emit(ir.ir_load_const_f, 3, 0, 0, 0, 0, k1)
+  _ = b.emit(ir.ir_load_const_f, 4, 0, 0, 0, 0, k_hdr)
+  _ = b.emit(ir.ir_load_const_f, 5, 0, 0, 0, 0, k_half)
+  _ = b.emit(ir.ir_load_param_f, 6, 0, 0, 0, 0, 0)
+  _ = b.emit(ir.ir_load_param_f, 7, 0, 0, 0, 0, 1)
+  _ = b.emit(ir.ir_load_param_f, 8, 0, 0, 0, 0, 2)
+  cb2d_sanitize_nan_to(b, 8, 8, 5, 2, 3, 44, 45)
+  _ = b.emit(ir.ir_sub_f, 9, 3, 8, 0, 0, 0)
+
+  # Load mv_p2c -> r10..r11, mv_c2p -> r12..r13, compute FB error |p2c + c2p| -> r14
+  _ = b.emit(ir.ir_load_const_f, 46, 0, 0, 0, 0, k_mv_hi)
+  _ = b.emit(ir.ir_neg_f, 47, 46, 0, 0, 0, 0)
+  _ = b.emit(ir.ir_load_hdr_i, 40, 0, 1, 0, 2, 0)
+  cb2d_sanitize_nan_to(b, 10, 40, 2, 47, 46, 44, 45)
+  cb2d_sanitize_nan_to(b, 11, 41, 2, 47, 46, 44, 45)
+  _ = b.emit(ir.ir_load_hdr_i, 40, 0, 1, 0, 3, 0)
+  cb2d_sanitize_nan_to(b, 12, 40, 2, 47, 46, 44, 45)
+  cb2d_sanitize_nan_to(b, 13, 41, 2, 47, 46, 44, 45)
+  _ = b.emit(ir.ir_add_f, 48, 10, 12, 0, 0, 0)
+  _ = b.emit(ir.ir_abs_f, 48, 48, 0, 0, 0, 0)
+  _ = b.emit(ir.ir_add_f, 49, 11, 13, 0, 0, 0)
+  _ = b.emit(ir.ir_abs_f, 49, 49, 0, 0, 0, 0)
+  _ = b.emit(ir.ir_add_f, 14, 48, 49, 0, 0, 0)
+
+  # Forward warp UV (into prev): (ix - p2c.x * t, iy - p2c.y * t) -> r15..r16, oob_f -> r17
+  _ = b.emit(ir.ir_u2f, 15, 0, 0, 0, 0, 0)
+  _ = b.emit(ir.ir_u2f, 16, 1, 0, 0, 0, 0)
+  _ = b.emit(ir.ir_mul_f, 48, 10, 8, 0, 0, 0)
+  _ = b.emit(ir.ir_mul_f, 49, 11, 8, 0, 0, 0)
+  _ = b.emit(ir.ir_sub_f, 15, 15, 48, 0, 0, 0)
+  _ = b.emit(ir.ir_sub_f, 16, 16, 49, 0, 0, 0)
+  _ = b.emit(ir.ir_mul_f, 15, 15, 6, 0, 0, 0)
+  _ = b.emit(ir.ir_mul_f, 16, 16, 7, 0, 0, 0)
+  _ = b.emit(ir.ir_cmp_lt_f, 17, 15, 2, 0, 0, 0)
+  _ = b.emit(ir.ir_cmp_gt_f, 44, 15, 3, 0, 0, 0)
+  _ = b.emit(ir.ir_or_u, 17, 17, 44, 0, 0, 0)
+  _ = b.emit(ir.ir_cmp_lt_f, 44, 16, 2, 0, 0, 0)
+  _ = b.emit(ir.ir_or_u, 17, 17, 44, 0, 0, 0)
+  _ = b.emit(ir.ir_cmp_gt_f, 44, 16, 3, 0, 0, 0)
+  _ = b.emit(ir.ir_or_u, 17, 17, 44, 0, 0, 0)
+
+  # Backward warp UV (into curr): (ix - c2p.x * (1-t), iy - c2p.y * (1-t)) -> r18..r19, oob_b -> r20
+  _ = b.emit(ir.ir_u2f, 18, 0, 0, 0, 0, 0)
+  _ = b.emit(ir.ir_u2f, 19, 1, 0, 0, 0, 0)
+  _ = b.emit(ir.ir_mul_f, 48, 12, 9, 0, 0, 0)
+  _ = b.emit(ir.ir_mul_f, 49, 13, 9, 0, 0, 0)
+  _ = b.emit(ir.ir_sub_f, 18, 18, 48, 0, 0, 0)
+  _ = b.emit(ir.ir_sub_f, 19, 19, 49, 0, 0, 0)
+  _ = b.emit(ir.ir_mul_f, 18, 18, 6, 0, 0, 0)
+  _ = b.emit(ir.ir_mul_f, 19, 19, 7, 0, 0, 0)
+  _ = b.emit(ir.ir_cmp_lt_f, 20, 18, 2, 0, 0, 0)
+  _ = b.emit(ir.ir_cmp_gt_f, 44, 18, 3, 0, 0, 0)
+  _ = b.emit(ir.ir_or_u, 20, 20, 44, 0, 0, 0)
+  _ = b.emit(ir.ir_cmp_lt_f, 44, 19, 2, 0, 0, 0)
+  _ = b.emit(ir.ir_or_u, 20, 20, 44, 0, 0, 0)
+  _ = b.emit(ir.ir_cmp_gt_f, 44, 19, 3, 0, 0, 0)
+  _ = b.emit(ir.ir_or_u, 20, 20, 44, 0, 0, 0)
+
+  # Sample warped prev (r21..r23) and warped curr (r24..r26), raw curr (r27..r29)
+  _ = b.emit(ir.ir_sample_hdr, 40, 15, 16, 0, 0, 0)
+  cb2d_sanitize(b, 21, 40, 2, 4, 45)
+  cb2d_sanitize(b, 22, 41, 2, 4, 45)
+  cb2d_sanitize(b, 23, 42, 2, 4, 45)
+  _ = b.emit(ir.ir_sample_hdr, 40, 18, 19, 0, 1, 0)
+  cb2d_sanitize(b, 24, 40, 2, 4, 45)
+  cb2d_sanitize(b, 25, 41, 2, 4, 45)
+  cb2d_sanitize(b, 26, 42, 2, 4, 45)
+  _ = b.emit(ir.ir_load_hdr_i, 40, 0, 1, 0, 1, 0)
+  cb2d_sanitize(b, 27, 40, 2, 4, 45)
+  cb2d_sanitize(b, 28, 41, 2, 4, 45)
+  cb2d_sanitize(b, 29, 42, 2, 4, 45)
+
+  # Load ui_reactive (r30=reactive, r31=ui_is_on)
+  _ = b.emit(ir.ir_load_hdr_i, 40, 0, 1, 0, 4, 0)
+  cb2d_sanitize(b, 30, 40, 2, 3, 45)
+  _ = b.emit(ir.ir_cmp_gt_f, 31, 43, 5, 0, 0, 0)
+
+  # Base bidirectional blend: (1-t)*fwd + t*bwd, hole-filled when one side is OOB.
+  _ = b.emit(ir.ir_mul_f, 48, 21, 9, 0, 0, 0)
+  _ = b.emit(ir.ir_fma_f, 32, 24, 8, 48, 0, 0)
+  _ = b.emit(ir.ir_mul_f, 48, 22, 9, 0, 0, 0)
+  _ = b.emit(ir.ir_fma_f, 33, 25, 8, 48, 0, 0)
+  _ = b.emit(ir.ir_mul_f, 48, 23, 9, 0, 0, 0)
+  _ = b.emit(ir.ir_fma_f, 34, 26, 8, 48, 0, 0)
+  # If fwd OOB -> use bwd; if bwd OOB -> use fwd.
+  _ = b.emit(ir.ir_select_f, 32, 24, 32, 17, 0, 0)
+  _ = b.emit(ir.ir_select_f, 33, 25, 33, 17, 0, 0)
+  _ = b.emit(ir.ir_select_f, 34, 26, 34, 17, 0, 0)
+  _ = b.emit(ir.ir_select_f, 32, 21, 32, 20, 0, 0)
+  _ = b.emit(ir.ir_select_f, 33, 22, 33, 20, 0, 0)
+  _ = b.emit(ir.ir_select_f, 34, 23, 34, 20, 0, 0)
+
+  # Confidence = 1 / (1 + 0.25 * fb_err) * (1 - reactive), fallback to raw curr when low.
+  _ = b.emit(ir.ir_load_const_f, 48, 0, 0, 0, 0, k_fb_scale)
+  _ = b.emit(ir.ir_fma_f, 48, 14, 48, 3, 0, 0)
+  _ = b.emit(ir.ir_div_f, 35, 3, 48, 0, 0, 0)
+  _ = b.emit(ir.ir_sub_f, 49, 3, 30, 0, 0, 0)
+  _ = b.emit(ir.ir_mul_f, 35, 35, 49, 0, 0, 0)
+  _ = b.emit(ir.ir_sub_f, 36, 3, 35, 0, 0, 0)
+
+  _ = b.emit(ir.ir_mul_f, 48, 27, 36, 0, 0, 0)
+  _ = b.emit(ir.ir_fma_f, 50, 32, 35, 48, 0, 0)
+  _ = b.emit(ir.ir_mul_f, 48, 28, 36, 0, 0, 0)
+  _ = b.emit(ir.ir_fma_f, 51, 33, 35, 48, 0, 0)
+  _ = b.emit(ir.ir_mul_f, 48, 29, 36, 0, 0, 0)
+  _ = b.emit(ir.ir_fma_f, 52, 34, 35, 48, 0, 0)
+
+  # Exact unwarped UI passthrough when ui_mask > 0.5
+  _ = b.emit(ir.ir_select_f, 50, 27, 50, 31, 0, 0)
+  _ = b.emit(ir.ir_select_f, 51, 28, 51, 31, 0, 0)
+  _ = b.emit(ir.ir_select_f, 52, 29, 52, 31, 0, 0)
+  cb2d_sanitize(b, 50, 50, 2, 4, 45)
+  cb2d_sanitize(b, 51, 51, 2, 4, 45)
+  cb2d_sanitize(b, 52, 52, 2, 4, 45)
+  _ = b.emit(ir.ir_mov_f, 53, 3, 0, 0, 0, 0)
+  _ = b.emit(ir.ir_store_hdr_i, 0, 0, 1, 50, 5, 0)
+  _ = b.emit(ir.ir_end, 0, 0, 0, 0, 0, 0)
+end
