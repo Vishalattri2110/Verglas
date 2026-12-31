@@ -161,14 +161,15 @@ def vdrs_clamp_even_dim(scaled: F64, max_dim: U32) -> U32
     return vdrs_min_render_dim
   end
   even: I64 = ((rounded + 1) / 2) * 2
-  res: U32 = even.to_u32
-  if res < vdrs_min_render_dim
-    return vdrs_min_render_dim
-  end
-  if even_max >= vdrs_min_render_dim and res > even_max
+  # Clamp in I64 before the narrowing cast: 0xFFFFFFFF rounds up to 2^32, which
+  # truncated to U32 would become 0 and defeat the even-max clamp.
+  if even_max >= vdrs_min_render_dim and even > even_max.to_i64
     return even_max
   end
-  res
+  if even < vdrs_min_render_dim.to_i64
+    return vdrs_min_render_dim
+  end
+  even.to_u32
 end
 
 # ---------------------------------------------------------------------------

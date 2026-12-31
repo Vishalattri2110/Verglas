@@ -25,7 +25,7 @@ V_PT_CFLAGS := -O2 -fPIC -ffunction-sections -fdata-sections \
 	-D_vcleanup_caller=_verglas_pt_vcleanup_caller \
 	-D_vinit_caller=_verglas_pt_vinit_caller
 
-.PHONY: all lib static freestanding core-obj pt-obj shaders bench v-tools hv-verify test test-h test-corbel test-v check-c clean
+.PHONY: all lib static freestanding core-obj pt-obj shaders bench v-tools hv-verify test test-h test-corbel test-v check-c check-freestanding check-tamper clean
 
 all: lib static freestanding shaders v-tools hv-verify
 
@@ -79,15 +79,45 @@ test-v: freestanding
 	$(V) test src/
 	$(V) test bindings/v/verglas/
 
-test: test-h test-corbel lib static check-c shaders test-v v-tools hv-verify
+# The H core object is compiled with --freestanding and must not import libc.
+# The V translation unit still emits memset for stack aggregate zero-init
+# (issue #9), and GCC with default stack-protector flags emits
+# __stack_chk_fail, so keep those two symbols on an explicit allowlist: any new
+# libc dependency fails the build.
+check-freestanding: freestanding
+	@undef=$$(nm -u $(OBJ_FREE) | awk '$$1 == "U" { print $$2 }' | grep -vx -e 'memset' -e '__stack_chk_fail' || true); \
+	if [ -n "$$undef" ]; then \
+	  echo "FAIL: unexpected undefined symbols in $(OBJ_FREE):"; \
+	  echo "$$undef"; \
+	  exit 1; \
+	fi
+	@undef_core=$$(nm -u $(CORE_OBJ) | awk '$$1 == "U" { print $$2 }' || true); \
+	if [ -n "$$undef_core" ]; then \
+	  echo "FAIL: $(CORE_OBJ) is not freestanding:"; \
+	  echo "$$undef_core"; \
+	  exit 1; \
+	fi
+	@echo "OK   $(OBJ_FREE) imports no libc symbols beyond memset (#9) and __stack_chk_fail"
+
+# Flip one bit in a generated .cbir shader and require the HV verifier to reject
+# it. The temporary copy is removed even when the run is interrupted.
+check-tamper: shaders hv-verify
+	@set -eu; \
+	TAMPER=$(BUILD_DIR)/shaders/_tamper_tmp.cbir; \
+	trap 'rm -f "$$TAMPER"' EXIT INT TERM; \
+	cp $(BUILD_DIR)/shaders/verglas_sharpen.cbir "$$TAMPER"; \
+	byte=$$(od -An -tu1 -j 36 -N 1 "$$TAMPER" | tr -d ' \n'); \
+	printf "\\$$(printf '%03o' $$((byte ^ 1)))" | dd of="$$TAMPER" bs=1 seek=36 count=1 conv=notrunc status=none; \
+	if ./$(VERIFY_BIN) >/dev/null 2>&1; then \
+	  echo "FAIL: HV verifier accepted tampered .cbir shader" >&2; \
+	  exit 1; \
+	fi; \
+	echo "OK   HV rejected tampered .cbir shader"
+
+test: test-h test-corbel lib static check-c check-freestanding shaders test-v v-tools hv-verify check-tamper
 	./$(CLI_BIN) info
 	./$(CLI_BIN) inspect-cbir $(BUILD_DIR)/shaders
 	./$(VERIFY_BIN)
-	cp $(BUILD_DIR)/shaders/verglas_sharpen.cbir $(BUILD_DIR)/shaders/_tamper_tmp.cbir
-	printf '\001' | dd of=$(BUILD_DIR)/shaders/_tamper_tmp.cbir bs=1 seek=36 count=1 conv=notrunc status=none
-	if ./$(VERIFY_BIN) >/dev/null 2>&1; then rm -f $(BUILD_DIR)/shaders/_tamper_tmp.cbir; exit 1; fi
-	rm -f $(BUILD_DIR)/shaders/_tamper_tmp.cbir
-	@echo "OK   HV rejected tampered .cbir shader"
 
 clean:
 	rm -rf $(BUILD_DIR)

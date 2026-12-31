@@ -1674,6 +1674,11 @@ pub fn verglas_pt_sh_accum_dir(probe &VerglasPtProbe, dx f32, dy f32, dz f32, ra
 		|| !vpt_isfinite_f32(solid_angle_w) || solid_angle_w <= 0.0 {
 		return
 	}
+	// Negative radiance would let later contributions cancel out earlier ones,
+	// and an unchecked f32 overflow would turn the whole channel into NaN.
+	if rad_r < 0.0 || rad_g < 0.0 || rad_b < 0.0 {
+		return
+	}
 	dlen := vpt_sqrt_f32(dx * dx + dy * dy + dz * dz)
 	if !vpt_isfinite_f32(dlen) || dlen <= 0.000001 {
 		return
@@ -1686,22 +1691,76 @@ pub fn verglas_pt_sh_accum_dir(probe &VerglasPtProbe, dx f32, dy f32, dz f32, ra
 	y1 := f32(0.48860251) * ndy * solid_angle_w
 	y2 := f32(0.48860251) * ndz * solid_angle_w
 	y3 := f32(0.48860251) * ndx * solid_angle_w
+	if !vpt_isfinite_f32(y0) || !vpt_isfinite_f32(y1) || !vpt_isfinite_f32(y2)
+		|| !vpt_isfinite_f32(y3) {
+		return
+	}
+	c_r0 := rad_r * y0
+	c_r1 := rad_r * y1
+	c_r2 := rad_r * y2
+	c_r3 := rad_r * y3
+	c_g0 := rad_g * y0
+	c_g1 := rad_g * y1
+	c_g2 := rad_g * y2
+	c_g3 := rad_g * y3
+	c_b0 := rad_b * y0
+	c_b1 := rad_b * y1
+	c_b2 := rad_b * y2
+	c_b3 := rad_b * y3
+	if !vpt_isfinite_f32(c_r0) || !vpt_isfinite_f32(c_r1) || !vpt_isfinite_f32(c_r2)
+		|| !vpt_isfinite_f32(c_r3) || !vpt_isfinite_f32(c_g0) || !vpt_isfinite_f32(c_g1)
+		|| !vpt_isfinite_f32(c_g2) || !vpt_isfinite_f32(c_g3) || !vpt_isfinite_f32(c_b0)
+		|| !vpt_isfinite_f32(c_b1) || !vpt_isfinite_f32(c_b2) || !vpt_isfinite_f32(c_b3) {
+		return
+	}
 
+	mut s_r0 := f32(0.0)
+	mut s_r1 := f32(0.0)
+	mut s_r2 := f32(0.0)
+	mut s_r3 := f32(0.0)
+	mut s_g0 := f32(0.0)
+	mut s_g1 := f32(0.0)
+	mut s_g2 := f32(0.0)
+	mut s_g3 := f32(0.0)
+	mut s_b0 := f32(0.0)
+	mut s_b1 := f32(0.0)
+	mut s_b2 := f32(0.0)
+	mut s_b3 := f32(0.0)
 	unsafe {
-		probe.sh_r[0] += rad_r * y0
-		probe.sh_r[1] += rad_r * y1
-		probe.sh_r[2] += rad_r * y2
-		probe.sh_r[3] += rad_r * y3
-
-		probe.sh_g[0] += rad_g * y0
-		probe.sh_g[1] += rad_g * y1
-		probe.sh_g[2] += rad_g * y2
-		probe.sh_g[3] += rad_g * y3
-
-		probe.sh_b[0] += rad_b * y0
-		probe.sh_b[1] += rad_b * y1
-		probe.sh_b[2] += rad_b * y2
-		probe.sh_b[3] += rad_b * y3
+		s_r0 = probe.sh_r[0] + c_r0
+		s_r1 = probe.sh_r[1] + c_r1
+		s_r2 = probe.sh_r[2] + c_r2
+		s_r3 = probe.sh_r[3] + c_r3
+		s_g0 = probe.sh_g[0] + c_g0
+		s_g1 = probe.sh_g[1] + c_g1
+		s_g2 = probe.sh_g[2] + c_g2
+		s_g3 = probe.sh_g[3] + c_g3
+		s_b0 = probe.sh_b[0] + c_b0
+		s_b1 = probe.sh_b[1] + c_b1
+		s_b2 = probe.sh_b[2] + c_b2
+		s_b3 = probe.sh_b[3] + c_b3
+	}
+	// Reject the whole contribution if any coefficient would leave the f32 range
+	// or become non-finite, leaving the probe unchanged.
+	if !vpt_isfinite_f32(s_r0) || !vpt_isfinite_f32(s_r1) || !vpt_isfinite_f32(s_r2)
+		|| !vpt_isfinite_f32(s_r3) || !vpt_isfinite_f32(s_g0) || !vpt_isfinite_f32(s_g1)
+		|| !vpt_isfinite_f32(s_g2) || !vpt_isfinite_f32(s_g3) || !vpt_isfinite_f32(s_b0)
+		|| !vpt_isfinite_f32(s_b1) || !vpt_isfinite_f32(s_b2) || !vpt_isfinite_f32(s_b3) {
+		return
+	}
+	unsafe {
+		probe.sh_r[0] = s_r0
+		probe.sh_r[1] = s_r1
+		probe.sh_r[2] = s_r2
+		probe.sh_r[3] = s_r3
+		probe.sh_g[0] = s_g0
+		probe.sh_g[1] = s_g1
+		probe.sh_g[2] = s_g2
+		probe.sh_g[3] = s_g3
+		probe.sh_b[0] = s_b0
+		probe.sh_b[1] = s_b1
+		probe.sh_b[2] = s_b2
+		probe.sh_b[3] = s_b3
 	}
 }
 

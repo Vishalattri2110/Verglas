@@ -33,6 +33,16 @@ priv def cb2d_luma709(b: Ptr[ir.CorbelIrBuilder], dst: U8, r: U8, g: U8, bl: U8,
   _ = b.emit(ir.ir_fma_f, dst, bl, wb, tmp, 0, 0)
 end
 
+# Decrement a U32 texture coordinate without wrapping at the border: 0u - 1u
+# underflows to 0xFFFFFFFF, which backends that clamp U32 coordinates read as
+# the opposite edge of the image. Border coordinates clamp to 0u instead.
+@[nogc]
+priv def cb2d_prev_coord(b: Ptr[ir.CorbelIrBuilder], dst: U8, coord: U8, one_r: U8, zero_r: U8, mask_r: U8, tmp_r: U8) -> Void
+  _ = b.emit(ir.ir_sub_u, tmp_r, coord, one_r, 0, 0, 0)
+  _ = b.emit(ir.ir_cmp_lt_u, mask_r, zero_r, coord, 0, 0, 0)
+  _ = b.emit(ir.ir_select_u, dst, tmp_r, zero_r, mask_r, 0, 0)
+end
+
 # 1. Cross-5 foreground-nearest depth-dilated motion vector pass.
 #    hdr_tex[0]: depth (R in [0, 1], smaller = nearer, NaN -> 1.0)
 #    hdr_tex[1]: motion vectors (R = mv_x px, G = mv_y px)
@@ -51,6 +61,7 @@ def build_depth_dilate_2d(b: Ptr[ir.CorbelIrBuilder]) -> Void
   _ = b.emit(ir.ir_load_in_u, 0, 0, 0, 0, 0, 0)
   _ = b.emit(ir.ir_load_in_u, 1, 0, 0, 0, 0, 1)
   _ = b.emit(ir.ir_load_const_u, 2, 0, 0, 0, 0, 1)
+  _ = b.emit(ir.ir_load_const_u, 24, 0, 0, 0, 0, 0)
   _ = b.emit(ir.ir_load_const_f, 3, 0, 0, 0, 0, k0)
   _ = b.emit(ir.ir_load_const_f, 4, 0, 0, 0, 0, k1)
   _ = b.emit(ir.ir_load_const_f, 5, 0, 0, 0, 0, k_edge)
@@ -65,7 +76,7 @@ def build_depth_dilate_2d(b: Ptr[ir.CorbelIrBuilder]) -> Void
   _ = b.emit(ir.ir_mov_f, 11, 10, 0, 0, 0, 0)
 
   # Neighbor 1: (ix, iy - 1)
-  _ = b.emit(ir.ir_sub_u, 19, 1, 2, 0, 0, 0)
+  cb2d_prev_coord(b, 19, 1, 2, 24, 25, 26)
   _ = b.emit(ir.ir_load_hdr_i, 12, 0, 19, 0, 0, 0)
   cb2d_sanitize_nan_to(b, 18, 12, 4, 3, 4, 16, 17)
   _ = b.emit(ir.ir_cmp_lt_f, 16, 18, 10, 0, 0, 0)
@@ -85,7 +96,7 @@ def build_depth_dilate_2d(b: Ptr[ir.CorbelIrBuilder]) -> Void
   _ = b.emit(ir.ir_max_f, 11, 11, 18, 0, 0, 0)
 
   # Neighbor 3: (ix - 1, iy)
-  _ = b.emit(ir.ir_sub_u, 19, 0, 2, 0, 0, 0)
+  cb2d_prev_coord(b, 19, 0, 2, 24, 25, 26)
   _ = b.emit(ir.ir_load_hdr_i, 12, 19, 1, 0, 0, 0)
   cb2d_sanitize_nan_to(b, 18, 12, 4, 3, 4, 16, 17)
   _ = b.emit(ir.ir_cmp_lt_f, 16, 18, 10, 0, 0, 0)
@@ -145,6 +156,7 @@ def build_sharpen_2d(b: Ptr[ir.CorbelIrBuilder]) -> Void
   _ = b.emit(ir.ir_load_in_u, 0, 0, 0, 0, 0, 0)
   _ = b.emit(ir.ir_load_in_u, 1, 0, 0, 0, 0, 1)
   _ = b.emit(ir.ir_load_const_u, 2, 0, 0, 0, 0, 1)
+  _ = b.emit(ir.ir_load_const_u, 52, 0, 0, 0, 0, 0)
   _ = b.emit(ir.ir_load_const_f, 3, 0, 0, 0, 0, k0)
   _ = b.emit(ir.ir_load_const_f, 4, 0, 0, 0, 0, k1)
   _ = b.emit(ir.ir_load_const_f, 5, 0, 0, 0, 0, k_hdr)
@@ -178,13 +190,13 @@ def build_sharpen_2d(b: Ptr[ir.CorbelIrBuilder]) -> Void
   dir: U32 = 0
   while dir < 4
     if dir == 0
-      _ = b.emit(ir.ir_sub_u, 29, 1, 2, 0, 0, 0)
+      cb2d_prev_coord(b, 29, 1, 2, 52, 53, 54)
       _ = b.emit(ir.ir_load_hdr_i, 24, 0, 29, 0, 0, 0)
     elsif dir == 1
       _ = b.emit(ir.ir_add_u, 29, 1, 2, 0, 0, 0)
       _ = b.emit(ir.ir_load_hdr_i, 24, 0, 29, 0, 0, 0)
     elsif dir == 2
-      _ = b.emit(ir.ir_sub_u, 29, 0, 2, 0, 0, 0)
+      cb2d_prev_coord(b, 29, 0, 2, 52, 53, 54)
       _ = b.emit(ir.ir_load_hdr_i, 24, 29, 1, 0, 0, 0)
     else
       _ = b.emit(ir.ir_add_u, 29, 0, 2, 0, 0, 0)
@@ -311,6 +323,7 @@ def build_temporal_2d(b: Ptr[ir.CorbelIrBuilder]) -> Void
   _ = b.emit(ir.ir_load_in_u, 0, 0, 0, 0, 0, 0)
   _ = b.emit(ir.ir_load_in_u, 1, 0, 0, 0, 0, 1)
   _ = b.emit(ir.ir_load_const_u, 2, 0, 0, 0, 0, 1)
+  _ = b.emit(ir.ir_load_const_u, 56, 0, 0, 0, 0, 0)
   _ = b.emit(ir.ir_load_const_f, 3, 0, 0, 0, 0, k0)
   _ = b.emit(ir.ir_load_const_f, 4, 0, 0, 0, 0, k1)
   _ = b.emit(ir.ir_load_const_f, 5, 0, 0, 0, 0, k_hdr)
@@ -384,13 +397,13 @@ def build_temporal_2d(b: Ptr[ir.CorbelIrBuilder]) -> Void
     if tap == 0
       _ = b.emit(ir.ir_load_hdr_i, 40, 0, 1, 0, 0, 0)
     elsif tap == 1
-      _ = b.emit(ir.ir_sub_u, 48, 1, 2, 0, 0, 0)
+      cb2d_prev_coord(b, 48, 1, 2, 56, 57, 58)
       _ = b.emit(ir.ir_load_hdr_i, 40, 0, 48, 0, 0, 0)
     elsif tap == 2
       _ = b.emit(ir.ir_add_u, 48, 1, 2, 0, 0, 0)
       _ = b.emit(ir.ir_load_hdr_i, 40, 0, 48, 0, 0, 0)
     elsif tap == 3
-      _ = b.emit(ir.ir_sub_u, 48, 0, 2, 0, 0, 0)
+      cb2d_prev_coord(b, 48, 0, 2, 56, 57, 58)
       _ = b.emit(ir.ir_load_hdr_i, 40, 48, 1, 0, 0, 0)
     else
       _ = b.emit(ir.ir_add_u, 48, 0, 2, 0, 0, 0)
@@ -620,6 +633,11 @@ def build_framegen_2d(b: Ptr[ir.CorbelIrBuilder]) -> Void
   _ = b.emit(ir.ir_select_f, 32, 21, 32, 20, 0, 0)
   _ = b.emit(ir.ir_select_f, 33, 22, 33, 20, 0, 0)
   _ = b.emit(ir.ir_select_f, 34, 23, 34, 20, 0, 0)
+  # Both warps OOB -> fall back to the unwarped current pixel (r44 = both_oob).
+  _ = b.emit(ir.ir_and_u, 44, 17, 20, 0, 0, 0)
+  _ = b.emit(ir.ir_select_f, 32, 27, 32, 44, 0, 0)
+  _ = b.emit(ir.ir_select_f, 33, 28, 33, 44, 0, 0)
+  _ = b.emit(ir.ir_select_f, 34, 29, 34, 44, 0, 0)
 
   # Confidence = 1 / (1 + 0.25 * fb_err) * (1 - reactive), fallback to raw curr when low.
   _ = b.emit(ir.ir_load_const_f, 48, 0, 0, 0, 0, k_fb_scale)
@@ -627,6 +645,8 @@ def build_framegen_2d(b: Ptr[ir.CorbelIrBuilder]) -> Void
   _ = b.emit(ir.ir_div_f, 35, 3, 48, 0, 0, 0)
   _ = b.emit(ir.ir_sub_f, 49, 3, 30, 0, 0, 0)
   _ = b.emit(ir.ir_mul_f, 35, 35, 49, 0, 0, 0)
+  # A pixel with no valid warp carries no motion-compensated confidence.
+  _ = b.emit(ir.ir_select_f, 35, 2, 35, 44, 0, 0)
   _ = b.emit(ir.ir_sub_f, 36, 3, 35, 0, 0, 0)
 
   _ = b.emit(ir.ir_mul_f, 48, 27, 36, 0, 0, 0)

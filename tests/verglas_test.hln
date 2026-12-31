@@ -15,6 +15,10 @@ def approx_eq(a: F32, b: F32, eps: F32) -> Bool
   abs_f32(a - b) <= eps
 end
 
+def is_finite_f32(x: F32) -> Bool
+  (bitcast[U32](x) & 0x7F800000.to_u32) != 0x7F800000.to_u32
+end
+
 def mat4_identity() -> verglas.VerglasMat4
   m = verglas.VerglasMat4.zero()
   m.m[0] = 1.0
@@ -76,6 +80,9 @@ def test_scaled_extents() -> Void
   check_even_extent(verglas.verglas_scaled_extent(1365, 767, 0), 1365, 767, 1364, 766)
   check_even_extent(verglas.verglas_scaled_extent(128, 96, 5), 128, 96, 64, 64)
   check_even_extent(verglas.verglas_scaled_extent(32, 32, 0), 32, 32, 64, 64)
+
+  # U32-max output clamps to the largest even dimension instead of truncating to 0
+  check_even_extent(verglas.verglas_scaled_extent(0xFFFFFFFF, 1080, 0), 0xFFFFFFFF, 1080, 4294967294, 1080)
 end
 
 def test_halton_sequence() -> Void
@@ -215,6 +222,21 @@ def test_depth_and_reprojection() -> Void
   t.assert(approx_eq(verglas.verglas_linearize_depth(1.0, 0.1, 100.0, 1), 0.1, 0.0001), "revz near")
   t.assert(approx_eq(verglas.verglas_linearize_depth(0.0, 0.1, 100.0, 1), 100.0, 0.001), "revz far")
   t.assert(approx_eq(verglas.verglas_linearize_depth(0.5, 0.1, 100.0, 0), verglas.verglas_linearize_depth(0.5, 0.1, 100.0, 1), 0.0001), "mid matches")
+  # Non-finite near/far planes are rejected instead of returning NaN
+  nan_plane: F32 = bitcast[F32](0x7FC00000.to_u32)
+  inf_plane: F32 = bitcast[F32](0x7F800000.to_u32)
+  t.assert(verglas.verglas_linearize_depth(0.5, nan_plane, 100.0, 0) == 0.0.to_f32, "NaN near plane returns 0")
+  t.assert(verglas.verglas_linearize_depth(0.5, 0.1, inf_plane, 0) == 0.0.to_f32, "+Inf far plane returns 0")
+  t.assert(verglas.verglas_linearize_depth(0.5, inf_plane, 100.0, 0) == 0.0.to_f32, "+Inf near plane returns 0")
+  # Huge finite planes: near*far overflows F32 even though the linearized
+  # depth still lies inside [near_plane, far_plane].
+  huge_near: F32 = 100000000000000000000.0
+  huge_far: F32 = 200000000000000000000.0
+  huge_lin: F32 = verglas.verglas_linearize_depth(0.5, huge_near, huge_far, 0)
+  t.assert(huge_lin > huge_near and huge_lin < huge_far, "huge finite planes stay in range")
+  t.assert(approx_eq(huge_lin, 133333333333333333333.333, 1000000000000000.0), "huge finite planes mid depth")
+  flt_max: F32 = bitcast[F32](0x7F7FFFFF.to_u32)
+  t.assert(approx_eq(verglas.verglas_linearize_depth(0.0, 10.0, flt_max, 0), 10.0, 0.0001), "far FLT_MAX near 10")
 
   # Depth confidence
   t.assert(approx_eq(verglas.verglas_depth_delta_confidence(10.0, 10.0, 0.05), 1.0, 0.000001), "equal depth conf 1")
@@ -357,6 +379,71 @@ def test_ycocg_roundtrip_and_variance_clamp() -> Void
     0.2, 0.3, 0.4, nil, 0, 1.25, 10.0, 10.0, 0.0, 0.0
   )
   t.assert(approx_eq(null_res.g, 0.3, 0.000001), "null sample ptr preserves history")
+end
+
+def test_temporal_clamp_non_finite_inputs() -> Void
+  nan_f32: F32 = bitcast[F32](0x7FC00000.to_u32)
+  inf_f32: F32 = bitcast[F32](0x7F800000.to_u32)
+
+  s = StaticArray[F32, 3].zero()
+  s[0] = 0.5
+  s[1] = 0.5
+  s[2] = 0.5
+
+  # NaN history falls back to the current neighborhood instead of black.
+  nan_hist: verglas.VerglasColorClampResult = verglas.verglas_temporal_clamp_ycocg(
+    nan_f32, 0.5, 0.5, &s[0], 1, 1.25, 10.0, 10.0, 0.0, 0.0
+  )
+  t.assert(approx_eq(nan_hist.r, 0.5, 0.00001), "NaN history r falls back to current")
+  t.assert(approx_eq(nan_hist.g, 0.5, 0.00001), "NaN history g falls back to current")
+  t.assert(approx_eq(nan_hist.b, 0.5, 0.00001), "NaN history b falls back to current")
+  t.assert(approx_eq(nan_hist.blend_weight, 0.10, 0.0001), "NaN history keeps blend weight")
+
+  # +Inf history is rejected the same way.
+  inf_hist: verglas.VerglasColorClampResult = verglas.verglas_temporal_clamp_ycocg(
+    inf_f32, 0.5, 0.5, &s[0], 1, 1.25, 10.0, 10.0, 0.0, 0.0
+  )
+  t.assert(approx_eq(inf_hist.r, 0.5, 0.00001), "Inf history r falls back to current")
+
+  # NaN reactive / lock masks must not poison the blend weight.
+  nan_mask: verglas.VerglasColorClampResult = verglas.verglas_temporal_clamp_ycocg(
+    0.5, 0.5, 0.5, &s[0], 1, 1.25, 10.0, 10.0, nan_f32, nan_f32
+  )
+  t.assert(approx_eq(nan_mask.r, 0.5, 0.00001), "NaN mask r finite")
+  t.assert(approx_eq(nan_mask.blend_weight, 0.10, 0.0001), "NaN mask blend weight")
+
+  # Samples near the F32 ceiling must not overflow the variance to NaN.
+  huge_f32: F32 = bitcast[F32](0x7F000000.to_u32)
+  big = StaticArray[F32, 6].zero()
+  big[0] = huge_f32
+  big[1] = 0.0
+  big[2] = 0.0
+  big[3] = huge_f32
+  big[4] = 0.0
+  big[5] = 0.0
+  big_res: verglas.VerglasColorClampResult = verglas.verglas_temporal_clamp_ycocg(
+    nan_f32, 0.0, 0.0, &big[0], 2, 1.25, 10.0, 10.0, 0.0, 0.0
+  )
+  t.assert(is_finite_f32(big_res.r), "HDR sample r finite")
+  t.assert(big_res.r > huge_f32 * 0.9, "HDR sample r keeps magnitude")
+  t.assert(is_finite_f32(big_res.blend_weight), "HDR sample blend weight finite")
+
+  # Nonzero variance with a large sample spread: var_*64 is finite in F64 but
+  # overflows F32, so the square root must be taken before narrowing.
+  flt_max: F32 = bitcast[F32](0x7F7FFFFF.to_u32)
+  spread = StaticArray[F32, 6].zero()
+  spread[0] = flt_max
+  spread[1] = 0.0
+  spread[2] = 0.0
+  spread[3] = 0.0
+  spread[4] = 0.0
+  spread[5] = 0.0
+  spread_res: verglas.VerglasColorClampResult = verglas.verglas_temporal_clamp_ycocg(
+    flt_max, 0.0, 0.0, &spread[0], 2, 0.25, 10.0, 10.0, 0.0, 0.0
+  )
+  t.assert(is_finite_f32(spread_res.r), "large spread r finite")
+  t.assert(spread_res.r < flt_max * 0.9, "large spread r clipped")
+  t.assert(spread_res.r > 0.0, "large spread r positive")
 end
 
 def test_build_push_constants() -> Void

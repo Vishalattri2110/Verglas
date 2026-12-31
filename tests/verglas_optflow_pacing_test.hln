@@ -81,6 +81,11 @@ def test_pyramid_extents_and_dispatch() -> Void
   d_zero: vof.VerglasOptFlowDispatch = vof.vof_dispatch_groups(0, 1080)
   t.assert_eq_u64(d_zero.x.to_u64, 0, "zero dispatch x")
   t.assert_eq_u64(d_zero.z.to_u64, 0, "zero dispatch z")
+
+  # Near-max dimensions must not wrap (w + 7) to 0 groups
+  d_max: vof.VerglasOptFlowDispatch = vof.vof_dispatch_groups(0xFFFFFFF9, 8)
+  t.assert_eq_u64(d_max.x.to_u64, 0x20000000, "near-max width keeps 0x20000000 groups")
+  t.assert_eq_u64(d_max.y.to_u64, 1, "height 8 needs 1 group")
 end
 
 def test_push_builders_sanitization() -> Void

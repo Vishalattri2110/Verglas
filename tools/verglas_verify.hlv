@@ -9,6 +9,7 @@
 import "std/hv" as hv
 import "std/str" as str
 import "abi" as abi
+import "ir" as ir
 import "ir_verify" as ir_verify
 
 meta VerglasShaderWarden
@@ -46,6 +47,9 @@ def validate_cbir_module(raw: Array[U8]~net_untrusted) -> Result[U32~trusted, Hv
   if rc != abi.corbel_ok
     return Result[U32~trusted, HvErr].err(HvErr.sanitize_rejected)
   end
+  if rep.stage != ir.ir_stage_compute
+    return Result[U32~trusted, HvErr].err(HvErr.sanitize_rejected)
+  end
   Result[U32~trusted, HvErr].ok(rep.insn_count)
 end
 
@@ -56,7 +60,7 @@ def verify_shader_dir() -> Result[U32, HvErr]
     caps: [Cap.fs_read],
     mode: EffectMode.immediate,
     path_prefix: "build/shaders/",
-    max_ops: 64,
+    max_ops: 256,
     auth: CausalAuth.delegated
   ) do |ctx|
     names = Fs.list_dir(ctx, "build/shaders")?
@@ -66,13 +70,13 @@ def verify_shader_dir() -> Result[U32, HvErr]
       if str.ends_with(name, ".cbir")
         full_path = "build/shaders/" + name
         st = Fs.stat(ctx, full_path)?
-        if st.is_dir != 0 or st.size < 64
+        if st.is_dir != 0 or st.size < 64 or st.size > 65536
           puts("FAIL #{name}: invalid CBIR file size #{st.size}")
           return Result[U32, HvErr].err(HvErr.sanitize_rejected)
         end
         raw = Fs.read_bytes(ctx, full_path)?
         insns = validate_cbir_module(raw)?
-        puts("PASS #{name} (bytes=#{st.size}, insns=#{insns}, blake3=ok)")
+        puts("PASS #{name} (bytes=#{raw.len}, insns=#{insns}, blake3=ok)")
         verified += 1
       end
       i += 1
