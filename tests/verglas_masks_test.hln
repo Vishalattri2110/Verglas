@@ -248,3 +248,34 @@ def test_history_weight_clamping_and_nan_safety() -> Void
   t.assert(vm.vmask_is_finite(w_nan) and w_nan >= 0.0.to_f32 and w_nan <= 1.0.to_f32, "history weight is NaN/Inf safe")
   t.assert(vm.vmask_eval_confidence_a(0.0.to_f32, 0.0.to_f32, 1.0.to_f32, true) == 0.0.to_f32, "reset zeroes confidence")
 end
+
+def test_smoothstep_keeps_infinite_inputs_monotone() -> Void
+  t.assert(vm.vmask_smoothstep(1.0.to_f32, 2.0.to_f32, f32_pos_inf()) == 1.0.to_f32, "+Inf maps to the upper edge")
+  t.assert(vm.vmask_smoothstep(1.0.to_f32, 2.0.to_f32, f32_neg_inf()) == 0.0.to_f32, "-Inf maps to the lower edge")
+  t.assert(vm.vmask_smoothstep(1.0.to_f32, 2.0.to_f32, 1.5.to_f32) == 0.5.to_f32, "midpoint stays 0.5")
+end
+
+def test_hdr_threshold_overflow_stays_silent_on_black() -> Void
+  pc = vm.vmask_push_default(1280, 720, 1920, 1080)
+  pc.hdr_threshold = bitcast[F32](0x7E967699.to_u32)  # 1e38
+  pc.pre_exposure = 1.0.to_f32
+  black = vm.VerglasRgb { r: 0.0.to_f32, g: 0.0.to_f32, b: 0.0.to_f32 }
+  r = vm.vmask_eval_emissive_r(black, black, black, black, black, 0.0.to_f32, &pc)
+  t.assert(r == 0.0.to_f32, "pitch-black pixel stays silent with an extreme HDR threshold")
+end
+
+def test_thin_edge_luma_overflow_keeps_luma_weight() -> Void
+  pc = vm.vmask_push_default(1280, 720, 1920, 1080)
+  n = pc.near_plane
+  f = pc.far_plane
+  d_wire = raw_depth_from_linear(12.0.to_f32, n, f, false)
+  d_sky = raw_depth_from_linear(120.0.to_f32, n, f, false)
+  huge: F32 = bitcast[F32](0x7E967699.to_u32)  # 1e38
+  b_wire = vm.vmask_eval_thin_edge_b(
+    d_wire,
+    d_wire, d_wire, d_sky, d_sky,
+    0.08.to_f32, huge, huge, huge, huge,
+    0.0.to_f32, 0.0.to_f32, 0.0.to_f32, &pc
+  )
+  t.assert(b_wire >= 0.85.to_f32 and b_wire <= 0.91.to_f32, "neighbour lumas near the F32 limit keep the full luma weight")
+end

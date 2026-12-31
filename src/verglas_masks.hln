@@ -10,6 +10,12 @@ const vmask_bind_aux_mask: U32 = 3
 const vmask_bind_reactive_mask_out: U32 = 4
 const vmask_bind_params_ubo: U32 = 5
 
+# Half-float max: the RGB inputs are already clamped here by vmask_safe_rgb,
+# so luma and HDR thresholds above it cannot be reached. Capping them keeps
+# four-tap luma sums and threshold scalings finite instead of overflowing F32
+# to +Inf, which collapsed the smoothstep edges into 0.0.
+const vmask_scalar_max: F32 = 65504.0
+
 const vmask_bit_reset: U32 = 1
 const vmask_bit_reversed_z: U32 = 2
 const vmask_bit_enable_water: U32 = 4
@@ -343,9 +349,14 @@ end
 
 @[nogc]
 def vmask_smoothstep(e0: F32, e1: F32, x: F32) -> F32
-  sx = vmask_safe_scalar(x)
   s0 = vmask_safe_scalar(e0)
   s1 = vmask_safe_scalar(e1)
+  # +Inf is above any finite edge pair; -Inf and NaN stay at the bottom.
+  if !vmask_is_finite(x)
+    if x > 0.0.to_f32 return 1.0.to_f32 end
+    if x < 0.0.to_f32 return 0.0.to_f32 end
+  end
+  sx = vmask_safe_scalar(x)
   if s1 <= s0
     if sx >= s1 return 1.0.to_f32 else return 0.0.to_f32 end
   end
@@ -425,7 +436,8 @@ def vmask_eval_emissive_r(
   if pe_raw > 0.00001.to_f32
     pe = vmask_clampf(pe_raw, 0.0625.to_f32, 16.0.to_f32)
   end
-  eff_thresh = vmask_maxf(vmask_safe_scalar(p.hdr_threshold), 0.25.to_f32) * pe
+  hdr_thresh = vmask_clampf(vmask_safe_scalar(p.hdr_threshold), 0.25.to_f32, vmask_scalar_max)
+  eff_thresh = hdr_thresh * pe
 
   l_mid = vmask_luma_709(c_mid)
   l_avg = 0.25.to_f32 * (vmask_luma_709(c_n) + vmask_luma_709(c_s) + vmask_luma_709(c_w) + vmask_luma_709(c_e))
@@ -638,11 +650,11 @@ def vmask_eval_thin_edge_b2(
     d_thresh = vmask_maxf(vmask_safe_scalar(p.thin_depth_thresh), 0.0001.to_f32)
     raw_edge = vmask_smoothstep(d_thresh, d_thresh * 3.0.to_f32, ridge_score)
 
-    sl_c = vmask_maxf(vmask_safe_scalar(l_c), 0.0.to_f32)
-    sl_n = vmask_maxf(vmask_safe_scalar(l_n), 0.0.to_f32)
-    sl_s = vmask_maxf(vmask_safe_scalar(l_s), 0.0.to_f32)
-    sl_w = vmask_maxf(vmask_safe_scalar(l_w), 0.0.to_f32)
-    sl_e = vmask_maxf(vmask_safe_scalar(l_e), 0.0.to_f32)
+    sl_c = vmask_clampf(vmask_safe_scalar(l_c), 0.0.to_f32, vmask_scalar_max)
+    sl_n = vmask_clampf(vmask_safe_scalar(l_n), 0.0.to_f32, vmask_scalar_max)
+    sl_s = vmask_clampf(vmask_safe_scalar(l_s), 0.0.to_f32, vmask_scalar_max)
+    sl_w = vmask_clampf(vmask_safe_scalar(l_w), 0.0.to_f32, vmask_scalar_max)
+    sl_e = vmask_clampf(vmask_safe_scalar(l_e), 0.0.to_f32, vmask_scalar_max)
     l_avg = 0.25.to_f32 * (sl_n + sl_s + sl_w + sl_e)
     l_lap = vmask_absf(sl_n + sl_s + sl_w + sl_e - 4.0.to_f32 * sl_c) * 0.25.to_f32
     l_contrast = l_lap / vmask_maxf(vmask_maxf(sl_c, l_avg), 0.08.to_f32 * pe)
