@@ -618,6 +618,11 @@ def build_framegen_2d(b: Ptr[ir.CorbelIrBuilder]) -> Void
   _ = b.emit(ir.ir_select_f, 32, 21, 32, 20, 0, 0)
   _ = b.emit(ir.ir_select_f, 33, 22, 33, 20, 0, 0)
   _ = b.emit(ir.ir_select_f, 34, 23, 34, 20, 0, 0)
+  # Both warps OOB -> fall back to the unwarped current pixel (r44 = both_oob).
+  _ = b.emit(ir.ir_and_u, 44, 17, 20, 0, 0, 0)
+  _ = b.emit(ir.ir_select_f, 32, 27, 32, 44, 0, 0)
+  _ = b.emit(ir.ir_select_f, 33, 28, 33, 44, 0, 0)
+  _ = b.emit(ir.ir_select_f, 34, 29, 34, 44, 0, 0)
 
   # Confidence = 1 / (1 + 0.25 * fb_err) * (1 - reactive), fallback to raw curr when low.
   _ = b.emit(ir.ir_load_const_f, 48, 0, 0, 0, 0, k_fb_scale)
@@ -625,6 +630,8 @@ def build_framegen_2d(b: Ptr[ir.CorbelIrBuilder]) -> Void
   _ = b.emit(ir.ir_div_f, 35, 3, 48, 0, 0, 0)
   _ = b.emit(ir.ir_sub_f, 49, 3, 30, 0, 0, 0)
   _ = b.emit(ir.ir_mul_f, 35, 35, 49, 0, 0, 0)
+  # A pixel with no valid warp carries no motion-compensated confidence.
+  _ = b.emit(ir.ir_select_f, 35, 2, 35, 44, 0, 0)
   _ = b.emit(ir.ir_sub_f, 36, 3, 35, 0, 0, 0)
 
   _ = b.emit(ir.ir_mul_f, 48, 27, 36, 0, 0, 0)
