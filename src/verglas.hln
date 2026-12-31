@@ -594,7 +594,10 @@ def verglas_linearize_depth(
   far_plane: F32,
   reversed_z: U32
 ) -> F32
-  if !vg_isfinite_f32(depth) or near_plane <= 0.0 or far_plane <= near_plane
+  if !vg_isfinite_f32(depth) or !vg_isfinite_f32(near_plane) or !vg_isfinite_f32(far_plane)
+    return 0.0
+  end
+  if near_plane <= 0.0 or far_plane <= near_plane
     return 0.0
   end
   d: F32 = vg_clamp_f32(depth, 0.0, 1.0)
@@ -606,7 +609,11 @@ def verglas_linearize_depth(
   if denom <= 0.000001
     return far_plane
   end
-  (near_plane * far_plane) / denom
+  linear: F32 = (near_plane * far_plane) / denom
+  if !vg_isfinite_f32(linear)
+    return 0.0
+  end
+  linear
 end
 
 @[nogc]

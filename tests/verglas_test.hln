@@ -215,6 +215,12 @@ def test_depth_and_reprojection() -> Void
   t.assert(approx_eq(verglas.verglas_linearize_depth(1.0, 0.1, 100.0, 1), 0.1, 0.0001), "revz near")
   t.assert(approx_eq(verglas.verglas_linearize_depth(0.0, 0.1, 100.0, 1), 100.0, 0.001), "revz far")
   t.assert(approx_eq(verglas.verglas_linearize_depth(0.5, 0.1, 100.0, 0), verglas.verglas_linearize_depth(0.5, 0.1, 100.0, 1), 0.0001), "mid matches")
+  # Non-finite near/far planes are rejected instead of returning NaN
+  nan_plane: F32 = bitcast[F32](0x7FC00000.to_u32)
+  inf_plane: F32 = bitcast[F32](0x7F800000.to_u32)
+  t.assert(verglas.verglas_linearize_depth(0.5, nan_plane, 100.0, 0) == 0.0.to_f32, "NaN near plane returns 0")
+  t.assert(verglas.verglas_linearize_depth(0.5, 0.1, inf_plane, 0) == 0.0.to_f32, "+Inf far plane returns 0")
+  t.assert(verglas.verglas_linearize_depth(0.5, inf_plane, 100.0, 0) == 0.0.to_f32, "+Inf near plane returns 0")
 
   # Depth confidence
   t.assert(approx_eq(verglas.verglas_depth_delta_confidence(10.0, 10.0, 0.05), 1.0, 0.000001), "equal depth conf 1")
