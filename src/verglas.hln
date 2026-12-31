@@ -199,6 +199,12 @@ end
 
 priv @[nogc]
 def vg_clamp_f32(x: F32, lo: F32, hi: F32) -> F32
+  if (bitcast[U32](x) & 0x7F800000.to_u32) == 0x7F800000.to_u32
+    if x > 0.0
+      return hi
+    end
+    return lo
+  end
   if x < lo
     return lo
   end
@@ -216,6 +222,27 @@ end
 priv @[nogc]
 def vg_isfinite_f32(x: F32) -> Bool
   (bitcast[U32](x) & 0x7F800000.to_u32) != 0x7F800000.to_u32
+end
+
+priv @[nogc]
+def vg_f32_max() -> F32
+  bitcast[F32](0x7F7FFFFF.to_u32)
+end
+
+# Replace non-finite or negative HDR samples with a finite, non-negative value
+# so temporal moments and interpolation never see NaN/Inf.
+priv @[nogc]
+def vg_sanitize_nonneg_f32(x: F32) -> F32
+  if !vg_isfinite_f32(x)
+    if x > 0.0
+      return vg_f32_max()
+    end
+    return 0.0
+  end
+  if x < 0.0
+    return 0.0
+  end
+  x
 end
 
 priv @[nogc]
@@ -254,6 +281,25 @@ def vg_sqrt_f32(x: F32) -> F32
   g = 0.5 * (g + xd / g)
   g = 0.5 * (g + xd / g)
   g.to_f32
+end
+
+# Square root that stays in F64: callers with large but finite variances need
+# the result in F64 before any narrowing cast to F32.
+priv @[nogc]
+def vg_sqrt_f64(x: F64) -> F64
+  if !(x > 0.0)
+    return 0.0
+  end
+  bits: U64 = bitcast[U64](x)
+  init_bits: U64 = (bits >> 1) + 0x1FF8000000000000.to_u64
+  g: F64 = bitcast[F64](init_bits)
+  g = 0.5 * (g + x / g)
+  g = 0.5 * (g + x / g)
+  g = 0.5 * (g + x / g)
+  g = 0.5 * (g + x / g)
+  g = 0.5 * (g + x / g)
+  g = 0.5 * (g + x / g)
+  g
 end
 
 priv @[nogc]
@@ -779,6 +825,9 @@ def vg_clip_aabb_ray(
   ext_x: F32, ext_y: F32, ext_z: F32,
   hist_x: F32, hist_y: F32, hist_z: F32
 ) -> VerglasVec3
+  if !vg_isfinite_f32(hist_x) or !vg_isfinite_f32(hist_y) or !vg_isfinite_f32(hist_z)
+    return VerglasVec3 { x: center_x, y: center_y, z: center_z }
+  end
   vx: F32 = hist_x - center_x
   vy: F32 = hist_y - center_y
   vz: F32 = hist_z - center_z
@@ -788,11 +837,13 @@ def vg_clip_aabb_ray(
   max_unit: F32 = vg_max_f32(rx, vg_max_f32(ry, rz))
   if max_unit > 1.0
     inv_u: F32 = 1.0 / max_unit
-    return VerglasVec3 {
-      x: center_x + vx * inv_u,
-      y: center_y + vy * inv_u,
-      z: center_z + vz * inv_u
-    }
+    out_x: F32 = center_x + vx * inv_u
+    out_y: F32 = center_y + vy * inv_u
+    out_z: F32 = center_z + vz * inv_u
+    if !vg_isfinite_f32(out_x) or !vg_isfinite_f32(out_y) or !vg_isfinite_f32(out_z)
+      return VerglasVec3 { x: center_x, y: center_y, z: center_z }
+    end
+    return VerglasVec3 { x: out_x, y: out_y, z: out_z }
   end
   VerglasVec3 { x: hist_x, y: hist_y, z: hist_z }
 end
@@ -816,41 +867,65 @@ def verglas_temporal_clamp_ycocg(
   if curr_samples == nil or sample_count == 0
     return VerglasColorClampResult { r: hist_r, g: hist_g, b: hist_b, blend_weight: 0.0, disoccluded: 0 }
   end
-  curr_r: F32 = curr_samples[0]
-  curr_g: F32 = curr_samples[1]
-  curr_b: F32 = curr_samples[2]
+  curr_r: F32 = vg_sanitize_nonneg_f32(curr_samples[0])
+  curr_g: F32 = vg_sanitize_nonneg_f32(curr_samples[1])
+  curr_b: F32 = vg_sanitize_nonneg_f32(curr_samples[2])
 
-  m1_x: F32 = 0.0
-  m1_y: F32 = 0.0
-  m1_z: F32 = 0.0
-  m2_x: F32 = 0.0
-  m2_y: F32 = 0.0
-  m2_z: F32 = 0.0
+  # Moments are accumulated in F64 so that HDR samples near the F32 ceiling do
+  # not overflow c.x * c.x to +Inf and turn the variance into Inf - Inf = NaN.
+  m1_x: F64 = 0.0
+  m1_y: F64 = 0.0
+  m1_z: F64 = 0.0
+  m2_x: F64 = 0.0
+  m2_y: F64 = 0.0
+  m2_z: F64 = 0.0
 
   i: U32 = 0
   while i < sample_count
-    off: Usize = (i * 3).to_usize
-    c: VerglasVec3 = verglas_rgb_to_ycocg(curr_samples[off], curr_samples[off + 1], curr_samples[off + 2])
-    m1_x = m1_x + c.x
-    m1_y = m1_y + c.y
-    m1_z = m1_z + c.z
-    m2_x = m2_x + c.x * c.x
-    m2_y = m2_y + c.y * c.y
-    m2_z = m2_z + c.z * c.z
+    off: Usize = i.to_usize * 3
+    c: VerglasVec3 = verglas_rgb_to_ycocg(
+      vg_sanitize_nonneg_f32(curr_samples[off]),
+      vg_sanitize_nonneg_f32(curr_samples[off + 1]),
+      vg_sanitize_nonneg_f32(curr_samples[off + 2])
+    )
+    cx: F64 = c.x.to_f64
+    cy: F64 = c.y.to_f64
+    cz: F64 = c.z.to_f64
+    m1_x = m1_x + cx
+    m1_y = m1_y + cy
+    m1_z = m1_z + cz
+    m2_x = m2_x + cx * cx
+    m2_y = m2_y + cy * cy
+    m2_z = m2_z + cz * cz
     i += 1
   end
 
-  inv_n: F32 = 1.0 / sample_count.to_f32
-  mu_x: F32 = m1_x * inv_n
-  mu_y: F32 = m1_y * inv_n
-  mu_z: F32 = m1_z * inv_n
-  var_x: F32 = vg_max_f32(m2_x * inv_n - mu_x * mu_x, 0.0)
-  var_y: F32 = vg_max_f32(m2_y * inv_n - mu_y * mu_y, 0.0)
-  var_z: F32 = vg_max_f32(m2_z * inv_n - mu_z * mu_z, 0.0)
+  inv_n: F64 = 1.0 / sample_count.to_f64
+  mu_x64: F64 = m1_x * inv_n
+  mu_y64: F64 = m1_y * inv_n
+  mu_z64: F64 = m1_z * inv_n
+  var_x64: F64 = m2_x * inv_n - mu_x64 * mu_x64
+  var_y64: F64 = m2_y * inv_n - mu_y64 * mu_y64
+  var_z64: F64 = m2_z * inv_n - mu_z64 * mu_z64
+  if var_x64 < 0.0
+    var_x64 = 0.0
+  end
+  if var_y64 < 0.0
+    var_y64 = 0.0
+  end
+  if var_z64 < 0.0
+    var_z64 = 0.0
+  end
+  mu_x: F32 = vg_clamp_f32(mu_x64.to_f32, -vg_f32_max(), vg_f32_max())
+  mu_y: F32 = vg_clamp_f32(mu_y64.to_f32, -vg_f32_max(), vg_f32_max())
+  mu_z: F32 = vg_clamp_f32(mu_z64.to_f32, -vg_f32_max(), vg_f32_max())
   g_clamped: F32 = vg_max_f32(gamma, 0.25)
-  ext_x: F32 = g_clamped * vg_sqrt_f32(var_x)
-  ext_y: F32 = g_clamped * vg_sqrt_f32(var_y)
-  ext_z: F32 = g_clamped * vg_sqrt_f32(var_z)
+  # Take the square root in F64 before narrowing: a finite F64 variance can
+  # still overflow F32, which would saturate ext_* and disable clipping.
+  g64: F64 = g_clamped.to_f64
+  ext_x: F32 = vg_clamp_f32((g64 * vg_sqrt_f64(var_x64)).to_f32, 0.0, vg_f32_max())
+  ext_y: F32 = vg_clamp_f32((g64 * vg_sqrt_f64(var_y64)).to_f32, 0.0, vg_f32_max())
+  ext_z: F32 = vg_clamp_f32((g64 * vg_sqrt_f64(var_z64)).to_f32, 0.0, vg_f32_max())
 
   hist_yc: VerglasVec3 = verglas_rgb_to_ycocg(hist_r, hist_g, hist_b)
   clipped: VerglasVec3 = vg_clip_aabb_ray(mu_x, mu_y, mu_z, ext_x, ext_y, ext_z, hist_yc.x, hist_yc.y, hist_yc.z)
@@ -872,9 +947,23 @@ def verglas_temporal_clamp_ycocg(
   end
   curr_weight: F32 = 1.0 - hist_weight
 
-  out_r: F32 = vg_max_f32(vg_lerp_f32(clipped_rgb.x, curr_r, curr_weight), 0.0)
-  out_g: F32 = vg_max_f32(vg_lerp_f32(clipped_rgb.y, curr_g, curr_weight), 0.0)
-  out_b: F32 = vg_max_f32(vg_lerp_f32(clipped_rgb.z, curr_b, curr_weight), 0.0)
+  # A non-finite clipped history must fall back to the current pixel instead of
+  # collapsing to black, which is what max(NaN, 0.0) used to produce.
+  out_r: F32 = vg_lerp_f32(clipped_rgb.x, curr_r, curr_weight)
+  out_g: F32 = vg_lerp_f32(clipped_rgb.y, curr_g, curr_weight)
+  out_b: F32 = vg_lerp_f32(clipped_rgb.z, curr_b, curr_weight)
+  if !vg_isfinite_f32(out_r)
+    out_r = curr_r
+  end
+  if !vg_isfinite_f32(out_g)
+    out_g = curr_g
+  end
+  if !vg_isfinite_f32(out_b)
+    out_b = curr_b
+  end
+  out_r = vg_max_f32(out_r, 0.0)
+  out_g = vg_max_f32(out_g, 0.0)
+  out_b = vg_max_f32(out_b, 0.0)
 
   VerglasColorClampResult {
     r: out_r,
