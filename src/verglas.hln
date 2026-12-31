@@ -595,7 +595,10 @@ def verglas_linearize_depth(
   far_plane: F32,
   reversed_z: U32
 ) -> F32
-  if !vg_isfinite_f32(depth) or near_plane <= 0.0 or far_plane <= near_plane
+  if !vg_isfinite_f32(depth) or !vg_isfinite_f32(near_plane) or !vg_isfinite_f32(far_plane)
+    return 0.0
+  end
+  if near_plane <= 0.0 or far_plane <= near_plane
     return 0.0
   end
   d: F32 = vg_clamp_f32(depth, 0.0, 1.0)
@@ -603,11 +606,21 @@ def verglas_linearize_depth(
   if reversed_z != 0
     z = 1.0 - d
   end
-  denom: F32 = near_plane + (1.0 - z) * (far_plane - near_plane)
-  if denom <= 0.000001
+  # Do the division in F64: near_plane * far_plane overflows F32 for huge
+  # finite planes even though the result stays within [near_plane, far_plane].
+  near64: F64 = near_plane.to_f64
+  far64: F64 = far_plane.to_f64
+  z64: F64 = z.to_f64
+  denom64: F64 = near64 + (1.0 - z64) * (far64 - near64)
+  if denom64 <= 0.000001
     return far_plane
   end
-  (near_plane * far_plane) / denom
+  linear64: F64 = (near64 * far64) / denom64
+  linear: F32 = linear64.to_f32
+  if !vg_isfinite_f32(linear)
+    return 0.0
+  end
+  linear
 end
 
 @[nogc]

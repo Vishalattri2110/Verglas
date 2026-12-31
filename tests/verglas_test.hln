@@ -218,6 +218,21 @@ def test_depth_and_reprojection() -> Void
   t.assert(approx_eq(verglas.verglas_linearize_depth(1.0, 0.1, 100.0, 1), 0.1, 0.0001), "revz near")
   t.assert(approx_eq(verglas.verglas_linearize_depth(0.0, 0.1, 100.0, 1), 100.0, 0.001), "revz far")
   t.assert(approx_eq(verglas.verglas_linearize_depth(0.5, 0.1, 100.0, 0), verglas.verglas_linearize_depth(0.5, 0.1, 100.0, 1), 0.0001), "mid matches")
+  # Non-finite near/far planes are rejected instead of returning NaN
+  nan_plane: F32 = bitcast[F32](0x7FC00000.to_u32)
+  inf_plane: F32 = bitcast[F32](0x7F800000.to_u32)
+  t.assert(verglas.verglas_linearize_depth(0.5, nan_plane, 100.0, 0) == 0.0.to_f32, "NaN near plane returns 0")
+  t.assert(verglas.verglas_linearize_depth(0.5, 0.1, inf_plane, 0) == 0.0.to_f32, "+Inf far plane returns 0")
+  t.assert(verglas.verglas_linearize_depth(0.5, inf_plane, 100.0, 0) == 0.0.to_f32, "+Inf near plane returns 0")
+  # Huge finite planes: near*far overflows F32 even though the linearized
+  # depth still lies inside [near_plane, far_plane].
+  huge_near: F32 = 100000000000000000000.0
+  huge_far: F32 = 200000000000000000000.0
+  huge_lin: F32 = verglas.verglas_linearize_depth(0.5, huge_near, huge_far, 0)
+  t.assert(huge_lin > huge_near and huge_lin < huge_far, "huge finite planes stay in range")
+  t.assert(approx_eq(huge_lin, 133333333333333333333.333, 1000000000000000.0), "huge finite planes mid depth")
+  flt_max: F32 = bitcast[F32](0x7F7FFFFF.to_u32)
+  t.assert(approx_eq(verglas.verglas_linearize_depth(0.0, 10.0, flt_max, 0), 10.0, 0.0001), "far FLT_MAX near 10")
 
   # Depth confidence
   t.assert(approx_eq(verglas.verglas_depth_delta_confidence(10.0, 10.0, 0.05), 1.0, 0.000001), "equal depth conf 1")
